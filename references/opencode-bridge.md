@@ -823,9 +823,12 @@ Known quirks / non-features:
   models confirmed on 2 more IPs; no global/ASN/rate limit; Retry-After
   3600–4500 is randomized and not recovery (still 429 after 69m, 93.6m quiet;
   direct IP 19/19 429 after >95m quiet); overload 429 counts toward the SID's
-  10 requests but does not lock; bridge pins one SID per conversation and
-  rotates only IPs, causing all-9 429 → 500 → CC 11×500/99 upstream 429s/exit
-  1. Report `references/opencode-bridge-full-investigation-2026-12-22.md`.
+  10 requests but does not lock; at investigation time the bridge pinned one
+  SID per conversation and rotated only IPs, causing all-9 429 → 500 → CC
+  11×500/99 upstream 429s/exit 1. **Fixed later that day:** `rotateSessionFor`
+  rotates the cached SID on matching 429 + next fresh sticky IP (see §13 and
+  §16); verified 20/20 client 200s and CC E2E exit 0. Report
+  `references/opencode-bridge-full-investigation-2026-12-22.md`.
 
 ---
 

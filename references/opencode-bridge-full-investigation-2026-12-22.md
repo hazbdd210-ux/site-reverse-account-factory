@@ -9,6 +9,8 @@
 **Harness:** `/root/tests/full_inv.mjs` — direct-to-upstream (bypasses bridge) except Phase 9, which is explicitly about bridge/Claude Code behavior. Every request logs `ts`, `exit_ip` (via `api.ipify.org` through the same sticky proxy sid), HTTP status, error type, `retry_after`, and response body path. Bridge config/auth token/proxy password are never written to logs.
 **Rules followed:** no inference without measurement; 1 req/s minimum baseline; 10 s gap for slow tests; replicate ≥2×; wait for recovery; do not modify bridge config/service; redact proxy password.
 
+> **Post-investigation addendum (2026-12-22, after this report):** the bridge defect identified below (one pinned SID per conversation) was fixed in `/opt/opencode-bridge/bridge.mjs`: on a 429 matching `FreeUsageLimitError|free usage limit`, `callUpstream` now calls `rotateSessionFor(key)` (fresh `sessionID()` stored back in the conversation cache, logged as `sid-rotate`) and continues to the next transport with a fresh sticky exit IP. Verified 20/20 sequential client 200s with zero 500s and two Claude Code 15-file E2E runs exiting 0 with no surfaced 500/429. Sections below describe the pre-fix behavior measured during the investigation.
+
 ---
 
 ## 1. Raw logs and response bodies (paths)

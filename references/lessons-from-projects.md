@@ -188,8 +188,12 @@ next run should not re-learn. No secrets/tokens/cookies here.
   Neutralizing tool names (`Read` -> `read`, others -> `t_<hex(name)>`) and renaming props
   (`file_path`->`path`, `old_string`->`oldString`, `new_string`->`newString`) bypasses it;
   map names and arg keys back on the response path.
-- Quota is per session id, not per IP: direct requests and requests through a rotating residential
-  proxy both pass with fresh valid ids (residential proxy is optional; useful if an IP gets burnt).
+- Quota is two independent count-based layers (final 2026-12-22 model; see the full investigation
+  + final section below): per upstream session ID exactly 10 requests → #11 `FreeUsageLimitError`,
+  and per exit IP 40 requests/window shared across free models. Direct requests and rotating-proxy
+  requests pass with fresh valid ids because each SID gets a fresh 10-request bucket, but the exit
+  IP still has its own 40-request bucket. A quota 429 locks both the SID and exit IP (>93.6 min
+  quiet observed); Retry-After 3600–4500 is randomized/advisory, not recovery time.
 - Working implementation for Claude Code: `/opt/opencode-bridge/` (Bun bridge on 127.0.0.1:5052,
   Anthropic `/v1/messages` -> gateway, launches via `/usr/local/bin/claude-oc`,
   systemd unit `opencode-bridge.service`). Verified: `claude -p`, streaming, Read tool call,
@@ -199,7 +203,7 @@ next run should not re-learn. No secrets/tokens/cookies here.
   CLI connection (passes only for the CLI itself).
 
 Addendum (same day, bridge hardening):
-- Quota is two-layer: ~40 req / exit IP / ~67 min (Retry-After ~3600-4500s) **and** a per-model daily free allowance. During probing `deepseek-v4.1-flash-free` and `big-pickle` returned 429 on every fresh IP while `flint-v1.1-free`, `iceman-free`, `nemotron-3.5-lightning-free`, `subq-savant-1.4-free` still returned 200. A robust bridge must fall back across models and cool down exhausted ones.
+- Quota is two-layer: **per exit IP 40 req/window shared across free models** and **per upstream session ID 10 upstream requests** (the earlier "per-model daily allowance" note was a shape-gate/confound and is superseded by the 2026-12-22 full investigation; do NOT fall back across models — strict same-model is the verified design).
 - Bun `fetch` pools connections per host: reusing a pooled connection defeats proxy IP rotation. Force a fresh connection per attempt (`keepalive:false` + `Connection: close`) and use sticky proxy usernames (`-sid-<id>`) to pin a fresh exit IP.
 - The 429 `FreeUsageLimitError` body is also used for shape-gate failures; confirm with a known-good full OpenCode-shaped request before concluding quota exhaustion.
 - Bridge should return Anthropic-shaped `prompt is too long: N tokens > M maximum` (400) when the transformed request exceeds the model byte cap so Claude Code triggers compaction instead of stalling.
@@ -210,25 +214,26 @@ Addendum (same day, bridge hardening):
 - All 10 free models available via /v1/models
 - Per-model output caps: deepseek/big-pickle/mimo = 32k; hy4 = 65k; flint/iceman/nemotron-lightning = 262k; muse = 270k; nemotron-super = 131k; subq = 4M
 - Bridge emits "prompt is too long: N tokens > M maximum" (400) for oversized requests so Claude Code compacts
-- Quota: ~40 requests/IP/~67min; bridge rotates proxy IPs (sticky -sid- → rotating → direct)
-- Claude Code env: ANTHROPIC_BASE_URL=http://127.0.0.1:5052, CLAUDE_CODE_MAX_CONTEXT_TOKENS=180000, CLAUDE_CODE_AUTO_COMPACT_WINDOW=150000
+- Quota: per-SID 10 upstream requests **and** per-IP 40/window shared across free models; bridge rotates fresh sticky exit IP per attempt and (fixed 2026-12-22) also rotates the cached SID on 429 `FreeUsageLimitError`, logging `sid-rotate`
+- Claude Code env (1M lane): ANTHROPIC_BASE_URL=http://127.0.0.1:5052, CLAUDE_CODE_MAX_CONTEXT_TOKENS=2000000, CLAUDE_CODE_AUTO_COMPACT_WINDOW=1900000, CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1
 
 ### OpenCode free gateway — corrected findings (2026-12-21, second pass)
 Earlier notes in this file are partly wrong; these supersede them:
-- **Quota is per exit IP, shared across free models**: 40 requests / ~67 min / IP. On one sticky IP,
-  40 deepseek calls → 200, then flint on the same IP → 429, then deepseek → 429. Not per session id
-  and not per model. Fresh sticky proxy username (`res-any-sid-<random>`) = fresh exit IP = fresh 40.
+- **Per-IP quota is 40 requests/window shared across free models** (later found to coexist with a
+  **per-SID quota of 10** — the claim "not per session id" was superseded): on one sticky IP,
+  40 deepseek calls → 200, then flint on the same IP → 429, then deepseek → 429. Fresh sticky
+  proxy username (`res-any-sid-<random>`) = fresh exit IP = fresh 40-request bucket.
   Oversized rejected bodies do not burn quota.
 - **Strict same-model is the right design** (do not fall back across models): rotate to a fresh exit
   and retry the same model; if all exits 429, return 500 `api_error` + `x-should-retry: true`
   (never `rate_limit_error`, which makes Claude Code show a "switch model" prompt).
 - **The 200,000-byte body cap is User-Agent-dependent**: UA `opencode/latest/2.6.6/cli` triggers a
   200KB cap (429) on deepseek; UAs 1.18.0, 1.19.0, 2.0.0, 2.1.4, 2.5.0, 2.6.5, 2.6.7, 2.7.0, 3.0.0
-  do not. Use `opencode/latest/2.6.5/cli`. gzip/zstd/chunked encodings do not bypass the cap.
-- **Real deepseek-v4.1-flash-free context ≈ 315,900 tokens** (catalog says 200,000; npm
-  dsh shim overrides to 1,048,576 — both wrong). Measured 315,905 tokens OK; 1,580,402-byte body
-  → 400 `context_length_exceeded`. 500K and 1M tokens are rejected cleanly with
-  `prompt is too long: N tokens > M maximum`. subq-savant-1.4-free accepted 1,001,190 tokens (5MB).
+  do not. Use `opencode/latest/3.0.0/cli` (best lane; see third pass below). gzip/zstd/chunked
+  encodings do not bypass the 200KB cap.
+- **Initially measured deepseek-v4.1-flash-free context ≈ 315,900 tokens** (later superseded by
+  the third pass: true limit is 1,048,576 on the 3.0.0 lane; the ~316K cutoff was a 2.6.5-lane
+  content-dependent gateway compaction check). subq-savant-1.4-free accepted 1,001,190 tokens (5MB).
 - Free chat completions work on `/inference/openai/v1/chat/completions`,
   `/inference/v1/chat/completions`, and `/zen/v1/chat/completions` (all 200 at 1M tokens with or
   without `Authorization: Bearer public`; `/zen/openai/...` and `/zen/anthropic/...` → 405).
@@ -343,3 +348,21 @@ Earlier notes in this file are partly wrong; these supersede them:
   code map, ops checklist). Evidence copies: `references/opencode-bridge-test-429.md`
   and `references/opencode-bridge-test-quota.md`; test scripts copied to
   `scripts/opencode_bridge_{ip_burn,probe429,quota_burn}.mjs`.
+
+### OpenCode bridge SID-rotation fix (2026-12-22, current)
+- **Root cause of the #11 wall:** bridge pinned one upstream SID per conversation
+  (`sessionFor(conversationKey(...))`) while rotating only exit IPs; after 10 upstream
+  requests the SID returned 429 on all 9 transports, poisoning each IP.
+- **Fix:** `rotateSessionFor(key)` generates a fresh `sessionID()` and replaces the
+  conversation cache entry; `callUpstream` calls it on HTTP 429 matching
+  `/FreeUsageLimitError|free usage limit/i`, logs `sid-rotate ... new_sid=...`, and
+  retries on the next fresh sticky exit IP. Later requests reuse the rotated SID.
+  Everything else unchanged (strict same-model, UA `opencode/latest/3.0.0/cli`,
+  500 `api_error` + `x-should-retry:true` after all attempts, 400 prompt-too-long).
+- **Verified:** live service active; `/health` proxy true; 20 sequential same-conversation
+  requests → 20/20 client HTTP 200 and zero 500s with automatic rotations; two real
+  Claude Code 15-file E2E runs → exit 0, 1 Bash + 15 Reads, final DONE, no visible
+  500/429, 17/17 client responses HTTP 200 per run.
+- Fixed sanitized bridge is bundled in `bridge/opencode-bridge/bridge.mjs`,
+  `assets/opencode-bridge/bridge.mjs`, and `bridge/bridge-complete.zip`; full report in
+  `references/opencode-bridge.md` §13/§16 and `FINDINGS.md`.

@@ -1,3 +1,11 @@
+> **SUPERSEDED IN PART (2026-12-22 later full investigation):** the Dec 21
+> burst wall is explained by the upstream per-session-ID quota of 10 requests:
+> the first 10 requests used one conversation SID, #11 hit the quota; the bridge
+> reuses that SID on all 9 fresh-IP transports, and a `FreeUsageLimitError` 429
+> also locks the exit IP. Retry-After 3600–4500 is randomized/advisory, not real
+> recovery; locks persisted >93.6 min quiet. See
+> `opencode-bridge-full-investigation-2026-12-22.md`.
+
 > Archived evidence report for `opencode-bridge.md` (copied from `/tmp/429-proxy-test-results.md`).
 > Note: the storm duration was later computed exactly as 21m33.6s (21:30:47.733Z–21:52:21.301Z);
 > the original draft said "~20m43s". No secrets (auth token/proxy password) are present.

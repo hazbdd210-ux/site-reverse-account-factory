@@ -58,7 +58,7 @@ A bridge you built for one customer usually works for every other installation o
 
 ## Responsible use
 
-Use this skill on installations you are licensed for or have written permission to analyse, for interoperability with your own software. It does not help circumvent licence checks, DRM, encrypted credentials or other access controls; when that is the only way in, ask the vendor or the customer's administrator. Analyse a copy, never the live system. Personal data in fixtures, logs and screenshots gets replaced before it leaves the test machine. See [legal and data protection](skills/bridge-anything/references/legal-and-data-protection.md) and REA's own [disclaimer](https://github.com/morluto/rea/blob/main/DISCLAIMER.md).
+Use this skill on installations you are licensed for or have written permission to analyse, for interoperability with your own software. It does not help circumvent licence checks, DRM, encrypted credentials or other access controls; when that is the only way in, ask the vendor or the customer's administrator. Analyse a copy, never the live system. Personal data in fixtures, logs and screenshots gets replaced before it leaves the test machine. See [legal and data protection](references/legal-and-data-protection.md) and REA's own [disclaimer](https://github.com/morluto/rea/blob/main/DISCLAIMER.md).
 
 ## Credits
 
