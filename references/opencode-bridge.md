@@ -755,21 +755,20 @@ Raw evidence: `/opt/opencode-bridge/FINDINGS.md`;
 | 1–49 | Header comment (design notes; quota comments are historical/stale — §13 has the verified per-SID-10 + per-IP-40 semantics) |
 | 50–133 | Config load, constants, `OUTPUT_CAP`/`CONTEXT_LIMIT`/`BYTE_CAP`, `outputCapFor`, `byteCapFor`, `contextLimitFor`, `effectiveTokenLimit` |
 | 135–162 | `B62`, `sessionID()` (exact CLI algorithm) |
-| 164–175 | `freshStickyProxy()` |
-| 177–221 | `fnv1a`, `conversationKey`, `sessionFor` (256-entry session cache) |
-| 223–241 | `attemptLog`, `log`, `sse`, `sleep` |
-| 242–259 | `pickModel` (strict route + echo) |
-| 261–269 | `textOfContent` |
-| 271–281 | `ENV_BLOCK`, `withEnv` |
-| 283–408 | `PROP_RENAME`, `renameSchema`, `DUMMY_READ`, `DUMMY_BASH`, `buildTools`, `unrenameToolName`, `unrenameArgs` |
-| 410–504 | `toOpenAI` (Anthropic → OpenAI body) |
-| 507–522 | `upstreamHeaders` |
-| 524–563 | `isRetryable`, `parseRetryAfter` (unused), `parseContextError`, `isContextError` |
-| 565–588 | `attemptTimeoutFor`, `attemptFetch` (AbortController header timeout, proxy, keepalive:false) |
-| 590–664 | `callUpstream` (transport chain, retry/rotation/network-fail logic) |
-| 666–718 | `mapFinish`, `parseAndUnrenameArgs`, `anthropicError`, `promptTooLongError`, `upstreamErrorResponse` |
-| 721–1010 | `Bun.serve`: `/health` (729–741), auth (743–749), `count_tokens` (751–764), `/v1/models` (766–776), `/v1/messages` (778–1006: body byte gate, upstream call, error map, non-stream 817–879, stream 881–1005), 404 (1008) |
-| 1012–1016 | startup log line |
+| 164–179 | `freshStickyProxy()`, `SESSION_KEEP`/`sessions` cache |
+| 181–235 | `fnv1a`, `conversationKey`, `sessionFor`, `rotateSessionFor` (256-entry session cache) |
+| 238–267 | `attemptLog`, `sidRotateLog`, `log`, `sse`, `sleep` |
+| 269–292 | `pickModel` (strict route + echo), `textOfContent` |
+| 294–304 | `ENV_BLOCK`, `withEnv` |
+| 306–432 | `PROP_RENAME`, `renameSchema`, `DUMMY_READ`, `DUMMY_BASH`, `buildTools`, `unrenameToolName`, `unrenameArgs` |
+| 434–527 | `toOpenAI` (Anthropic → OpenAI body) |
+| 529–545 | `upstreamHeaders` |
+| 547–589 | `isRetryable`, `parseRetryAfter` (unused), `parseContextError`, `isContextError` |
+| 591–612 | `attemptTimeoutFor`, `attemptFetch` (AbortController header timeout, proxy, keepalive:false) |
+| 614–695 | `callUpstream` (transport chain, retry/SID-rotation/network-fail logic) |
+| 697–749 | `mapFinish`, `parseAndUnrenameArgs`, `anthropicError`, `promptTooLongError`, `upstreamErrorResponse` |
+| 751–1042 | `Bun.serve`: `/health` (760–772), auth (774–780), `count_tokens` (782–795), `/v1/models` (797–807), `/v1/messages` (809–1038: body byte gate 824–836, upstream call 838, error map 840+, stream branch 916–1038), 404 (1040) |
+| 1044–1048 | startup log line |
 
 Known quirks / non-features:
 - **Session-ID rotation (fixed 2026-12-22):** `sessionFor(conversationKey(req,

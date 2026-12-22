@@ -5,7 +5,7 @@ Exact copies from `/opt/opencode-bridge/` on the VPS (2026-12-22), sanitized
 
 | File | Notes |
 |---|---|
-| `bridge.mjs` | Full bridge source (1,016 lines). Its top comment has historical wording ("per model and per exit IP"); see `references/opencode-bridge.md` §13/§17 for verified quota semantics. |
+| `bridge.mjs` | Full bridge source (1,048 lines, patched 2026-12-22 with per-SID rotation on 429 `FreeUsageLimitError` via `rotateSessionFor`). Its top comment has historical wording ("per model and per exit IP"); see `references/opencode-bridge.md` §13/§17 for verified quota semantics. |
 | `run.sh` | Service entrypoint using the Bun runtime bundled in `/root/.opencode/bin/opencode`. |
 | `config.example.json` | Template with placeholders for auth token and proxy. |
 | `opencode-bridge.service` | systemd unit (enabled, `Restart=always`). |
