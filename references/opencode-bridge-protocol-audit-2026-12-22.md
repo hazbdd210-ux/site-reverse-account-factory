@@ -579,9 +579,9 @@ exit1 max 32000 fatal num_turns4 308/36).
 
 **Changed**
 - `/opt/opencode-bridge/bridge.mjs` — backup taken before swap
-  (`/root/opencode-bridge-backup-<timestamp>.mjs`); patched 1,287-line /
-  52,568-byte version (sha256 `d28091d2…`) deployed via
-  `systemctl restart opencode-bridge` with rollback command documented.
+  (`/root/opencode-bridge-backup-20261222T142311Z.mjs`); patched 1,287-line /
+  52,568-byte version (sha256 `d28091d2…`) deployed 2026-12-22 14:23:11 UTC
+  via `systemctl restart opencode-bridge` with rollback command documented.
 - Skill/repo docs: `SKILL.md` YAML fix; `references/opencode-bridge.md`
   (reconciled to final 1,287-line code); `assets/opencode-bridge/{README,FINDINGS,PROVENANCE,config.example}`;
   copies under `bridge/opencode-bridge/` and live `/opt/opencode-bridge/`;
@@ -594,8 +594,16 @@ exit1 max 32000 fatal num_turns4 308/36).
   `egm@egm` installed, pilot reviewers returned findings; bridge baseline
   health ok + `/v1/messages` 200.
 - All before/after probes (round-1 + round-2), proxy retry matrix, CC
-  v2.1.354 E2E on copies, live service active + `/health` ok (including new
-  fields) + baseline request after swap.
+  v2.1.354 E2E on copies; live swap: `systemctl is-active` = active,
+  `MainPID=250183`, `NRestarts=0`, `/health` `ok:true` with all new fields
+  (`stream_idle_timeout_ms:120000`, `user_agent:opencode/latest/3.0.0/cli`,
+  `sessions_cached`, 10 byte caps/effective limits), `bridge.log` mode 600,
+  local no-upstream validation probes (missing max_tokens → 400, stream string
+  → 400, `count_tokens {}` → 400, valid `count_tokens` → 200 15, bad auth →
+  401, `/v1/models` → 200). Phase 0 baseline `/v1/messages` against the live
+  bridge had already returned 200 before the swap; no further live upstream
+  call was made after the swap to avoid burning free quota (live quota was
+  already in 429 wall during Phase 0).
 - Bundles sanitized: no config.json/auth token/proxy credentials; SKILL.md
   YAML validates with Python yaml.
 
@@ -617,10 +625,10 @@ exit1 max 32000 fatal num_turns4 308/36).
 ## 10. Rollback plan
 
 ```sh
-# backup made before swap:
-cp /opt/opencode-bridge/bridge.mjs /root/opencode-bridge-backup-<timestamp>.mjs
+# backup made before swap (2026-12-22 14:23:11 UTC):
+cp /opt/opencode-bridge/bridge.mjs /root/opencode-bridge-backup-20261222T142311Z.mjs
 # rollback:
-cp /root/opencode-bridge-backup-<timestamp>.mjs /opt/opencode-bridge/bridge.mjs
+cp /root/opencode-bridge-backup-20261222T142311Z.mjs /opt/opencode-bridge/bridge.mjs
 systemctl restart opencode-bridge
 systemctl is-active opencode-bridge
 curl -s http://127.0.0.1:5052/health
