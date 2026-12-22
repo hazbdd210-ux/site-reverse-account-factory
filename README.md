@@ -21,6 +21,14 @@ No credentials, proxy passwords, cookies, or auth tokens are stored in this
 repository. `config.json` and `.env` files are ignored. Proxy passwords are
 always redacted as `op-...REDACTED...`.
 
+## Install locally
+
+```bash
+cp -r site-reverse-account-factory ~/.claude/skills/
+# or: git clone git@github.com:hazbdd210-ux/site-reverse-account-factory.git \
+#       ~/.claude/skills/site-reverse-account-factory
+```
+
 ## Auto-sync
 
 This repository is mirrored automatically from the local skill directory by a
