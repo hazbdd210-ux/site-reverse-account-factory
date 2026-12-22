@@ -140,14 +140,14 @@ network_fail_limit 3, UA `opencode/latest/3.0.0/cli`, `project_id` `global`,
 
 ## 4. HTTP API surface
 
-Handled in `Bun.serve.fetch` (`bridge.mjs` 721–1010).
+Handled in `Bun.serve.fetch` (`bridge.mjs` 877–1238 in the patched 1,241-line bridge).
 
 | Route | Auth | Behavior |
 |---|---|---|
-| `GET /health` | **No** (checked before auth) | JSON: `{ok, model, models[], proxy:bool, auth:bool, proxy_attempts, attempt_timeout_ms, byte_caps{}, effective_token_limits{}}`. Does **not** expose `user_agent`. |
-| `POST /v1/messages` and `/messages` | Yes | Anthropic Messages API; streaming (SSE) by default, non-stream if `stream:false` |
-| `POST /v1/messages/count_tokens` and `/messages/count_tokens` | Yes | `{input_tokens: max(1, floor(JSON.stringify(body).length / 5.3))}` (calibrated to 3.0.0 cl100k lane; not exact for symbol-dense text) |
-| `GET /v1/models` | Yes | `{object:"list", data:[{id, display_name, description:"OpenCode free model <id>", object:"model"}]}` |
+| `GET /health` | **No** (checked before auth) | JSON: `{ok, model, models[], proxy:bool, auth:bool, proxy_attempts, attempt_timeout_ms, stream_idle_timeout_ms, user_agent, retries, network_fail_limit, sessions_cached, byte_caps{}, effective_token_limits{}}`. Still no auth; keep port firewalled when binding 0.0.0.0. |
+| `POST /v1/messages` and `/messages` | Yes | Anthropic Messages API; streaming (SSE) by default, non-stream if `stream:false`. Validates JSON object, `messages` array of objects, optional `tools` array of objects, `system` string/array, positive finite `max_tokens` (400 `invalid_request_error` on failure). |
+| `POST /v1/messages/count_tokens` and `/messages/count_tokens` | Yes | POST-only (GET falls through 404). Valid object -> `{input_tokens: max(1, floor(byteLength(JSON.stringify(body)) / 5.3))}`; invalid JSON/non-object -> 400 `invalid_request_error` (calibrated to 3.0.0 cl100k lane; not exact for symbol-dense text) |
+| `GET /v1/models` | Yes | `{object:"list", has_more:false, first_id, last_id, data:[{id, type:"model", display_name, created_at:1767225600, description:"OpenCode free model <id>", object:"model"}]}` |
 | anything else | Yes (if AUTH) | 404 `not_found_error` "not found" |
 
 Auth check: `x-api-key` or `Authorization: Bearer <token>` must equal
@@ -194,7 +194,7 @@ Measured gateway truth (2026-12-21):
 - `subq-savant-1.4-free`: 5,000,000-byte body → 200 at 1,001,190 tokens.
 - Small unmeasured free models keep the conservative 200,000-byte pre-check.
 
-**Local byte gate** (before any upstream call, line 796): if
+**Local byte gate** (before any upstream call; see §16): if
 `Buffer.byteLength(JSON.stringify(openAIPayload)) > byteCapFor(requestedModel)`
 → log `too-long bytes=X/Y model=...` and return 400 `invalid_request_error`
 `prompt is too long: ceil(bytes/4) tokens > effectiveTokenLimit maximum`.
@@ -204,7 +204,7 @@ Oversized rejected requests never reach upstream and **do not burn quota**.
 
 ## 6. Model routing (strict same-model, echo requested)
 
-`pickModel(body)` (242–259): candidates are `requested`,
+`pickModel(body)` (277–290): candidates are `requested`,
 `requested` minus `opencode/` prefix, that with `:`→`-`, last path segment,
 that with `:`→`-`. First candidate present in `MODELS` becomes route; if none
 match, route defaults to `MODEL` (deepseek). The **exact requested string is
@@ -215,13 +215,13 @@ quota/failure; it rotates exit IPs and retries the same model.
 
 ---
 
-## 7. Request translation (Anthropic → OpenAI, `toOpenAI` 410–504)
+## 7. Request translation (Anthropic → OpenAI, `toOpenAI` 517–618)
 
 Upstream body shape: `{model, messages, stream:true, stream_options:{include_usage:true}, tools?, tool_choice?, max_completion_tokens?, temperature?, top_p?, stop?}`.
 Note: upstream `stream:true` is **always** set, even when the client asked for
 `stream:false`; the bridge buffers SSE and returns a normal JSON message.
 
-**System / env block** (271–281): top-level `body.system` (string or text
+**System / env block** (354–364): top-level `body.system` (string or text
 blocks) becomes the first `{role:"system"}` message. If it does not match
 `/<env>[\s\S]*Working directory:/`, the bridge appends:
 
@@ -240,18 +240,30 @@ messages inside `body.messages` pass through raw (no env append).
 **Messages**:
 - string content → unchanged `{role, content}`.
 - array blocks:
-  - `tool_result` blocks → optional user text message first (if any text),
-    then one `{role:"tool", tool_call_id: tr.tool_use_id, content}` per result
-    (array content flattened to text; non-string JSON-stringified).
+  - `tool_result` blocks are emitted **first**, one `{role:"tool",
+    tool_call_id: tr.tool_use_id, content}` per result, because OpenAI requires
+    tool messages immediately after the assistant `tool_calls` turn. Content goes
+    through `toolResultText` (333–352): string kept; text array parts joined;
+    image parts become `[image omitted: tool returned <media_type> content; image
+    input is not supported upstream]`; document parts become `[document omitted:
+    document input is not supported upstream]`; `is_error:true` prefixes
+    `[tool error]`. Sibling non-tool blocks are then emitted as one user message
+    after the tool messages, preserving original text/image order.
   - assistant `tool_use` blocks → `{role:"assistant", content: text|null,
     tool_calls:[{id: id or call_<12hex>, type:"function", function:{name,
-    arguments: JSON.stringify(input)}}]}`.
-  - `image` blocks with `source.data` → OpenAI multimodal `image_url` data URL
-    (`data:<media_type>;base64,...`).
-  - plain text blocks → joined text.
-- Other Anthropic-only fields (`thinking`, `cache_control`, etc.) are dropped.
+    arguments: JSON.stringify(input)}}]}`; history tool name and top-level
+    argument keys are forward-renamed to match the upstream schema (e.g.
+    `file_path`→`path`, `old_string`→`oldString`).
+  - `image` blocks → OpenAI multimodal `image_url` part for both base64
+    (`data:<media_type>;base64,...`) and URL (`source.type:"url"` →
+    `image_url.url`). Mixed text/image blocks preserve order via
+    `blocksToOpenAIContent` (313–331); text-only arrays still collapse to a string.
+  - plain text blocks in other messages → joined text.
+- Other Anthropic-only fields (`thinking`, `cache_control`, `context_management`,
+  `output_config`, etc.) are dropped. A streamed `delta.reasoning_content` does
+  not become a `thinking` block; it only triggers throttled `ping` events (§11).
 
-**Tools** (`buildTools` 338–408):
+**Tools** (`buildTools` 439–514):
 - A tool named `read` (case-insensitive, first one) is sent upstream as
   `read`; `bash` likewise. If either is missing, bridge appends a neutral
   `DUMMY_READ` (`{path:string}`, required `["path"]`, `additionalProperties:false`)
@@ -259,19 +271,26 @@ messages inside `body.messages` pass through raw (no env append).
   `additionalProperties:false`) with descriptions — the gateway requires both
   names and neutral schemas.
 - Every other tool is renamed `t_` + hex of the original name (anti-Claude-Code
-  tool-shape filter).
-- Schema property renames: `file_path→path`, `old_string→oldString`,
-  `new_string→newString`, `replace_all→replaceAll`,
-  `notebook_path→notebookPath` (also rewritten in `required` arrays).
-- Assistant `tool_calls` names are renamed on the way up; tool-call names and
-  argument keys are renamed back on the response.
+  tool-shape filter). If that exceeds OpenAI's 64-char function-name limit, it is
+  deterministically hashed to `t_` + first 32 hex of sha256 (34 chars; collision
+  loop adds ` <n>`).
+- Schema property renames are **top-level only** and collision-safe
+  (`topLevelPropRename`/`renameSchema` 375–410): `file_path→path`,
+  `old_string→oldString`, `new_string→newString`, `replace_all→replaceAll`,
+  `notebook_path→notebookPath` (also rewritten in `required`). If the target
+  property already exists, the source is left unchanged so neither is lost.
+  Nested schema properties are not renamed, matching top-level response
+  unrenaming (`unrenameArgs` 507–514).
+- Assistant `tool_calls` names and top-level argument keys are renamed on the way
+  up; tool-call names and argument keys are renamed back on the response.
 - `tool_choice`: `{type:"any"}`→`"required"`, `{type:"tool",name}`→
-  `{type:"function",function:{name:<renamed>}}`, `{type:"auto"}`→`"auto"`;
-  other values omitted.
+  `{type:"function",function:{name:<renamed>}}`, `{type:"auto"}`→`"auto"`,
+  `{type:"none"}`→`"none"`; other values omitted.
 - `max_tokens` → `max_completion_tokens = min(max_tokens, outputCapFor(route))`;
-  `temperature`, `top_p`, `stop_sequences→stop` passed when present.
+  `temperature`, `top_p` passed when present; `stop_sequences` becomes `stop`
+  only when non-empty (empty array omitted).
 
-**Upstream request headers** (`upstreamHeaders` 507–522):
+**Upstream request headers** (`upstreamHeaders` 620–635):
 `Authorization: Bearer public` (the free-tier gateway credential, not a
 secret), `Content-Type: application/json`, `User-Agent: <config.user_agent>`,
 `x-opencode-client: cli`, `x-opencode-project: <project_id>`,
