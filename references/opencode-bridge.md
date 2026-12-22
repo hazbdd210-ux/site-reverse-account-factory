@@ -303,7 +303,7 @@ TLS connection per attempt (required for proxy exit rotation).
 
 ## 8. Session IDs & conversation caching
 
-**Exact CLI algorithm** (`sessionID()` 139–155, reverse-engineered from the
+**Exact CLI algorithm** (`sessionID()` 147–163, reverse-engineered from the
 opencode binary function X5):
 
 ```
@@ -325,7 +325,7 @@ are accepted; the counter matters only for CLI realism, bridge emulates it).
 When a test returns 429 on request #1, hash the body and verify the session
 id shape/tools/env block before blaming quota.
 
-**Conversation key** (`conversationKey` 189–205) picks a stable upstream
+**Conversation key** (`conversationKey` 197–212) picks a stable upstream
 session id per Claude Code conversation (so prompt caching works across turns
 while exit IP rotates per attempt):
 1. header `x-claude-code-session-id` → `cc:<value>`
@@ -334,12 +334,18 @@ while exit IP rotates per attempt):
    chars of first message text → `conv:<hash>`
 
 Cache `sessions` is a Map capped at `SESSION_KEEP=256`; hits are moved to the
-end, oldest key evicted. Session id is per client request, reused across
-upstream attempts of that request.
+end, oldest key evicted. Session id is reused across upstream attempts of one
+request **except** quota rotation: `callUpstream` calls `rotateSessionFor(key)`
+(233–244) on a 429 matching `FreeUsageLimitError|free usage limit`, replacing
+the cached SID with a fresh `sessionID()` and logging `sid-rotate`; subsequent
+attempts and requests use the new SID (and fresh sticky exit IP). Overload 429s
+do not rotate. Rotation is per conversation key; truly concurrent requests that
+hit the quota 429 simultaneously can race and rotate twice (benign, last write
+wins, but one request may use an already-replaced SID once).
 
 ---
 
-## 9. Attempt chain, proxy rotation, timeouts (`callUpstream` 590–664)
+## 9. Attempt chain, proxy rotation, timeouts (`callUpstream` 706–787)
 
 Transport list for one client request (when `proxy` is configured):
 
@@ -352,11 +358,15 @@ Transport list for one client request (when `proxy` is configured):
 - `rotating`: base proxy URL unchanged (no sid) = provider rotating exit.
 - `direct`: no proxy → VPS public IP (`46.62.152.43`).
 - `MAX_ATTEMPTS = retries` (10) caps loop; with 9 transports it runs ≤9.
-- Per-attempt timeout (`attemptTimeoutFor` 568–570):
-  `min(180_000, attempt_timeout_ms + ceil(bodyBytes/100_000)*2000)` ms.
+- Per-attempt timeout (`attemptTimeoutFor` 683–687):
+  `min(180_000, attempt_timeout_ms + ceil(Buffer.byteLength(bodyStr)/100_000)*2000)` ms.
   Abort timer only guards **response header arrival**; cleared as soon as
   headers arrive so long streams are not cut. (1M-token 5.5 MB request takes
-  10–90 s to start responding; base 8 s would abort it.)
+  10–90 s to start responding; base 8 s would abort it.) After headers, every
+  body read goes through `readChunk` (789–804) with an idle deadline
+  `stream_idle_timeout_ms` (config, default 120000, clamped 1000–600000); a stall
+  cancels the reader and raises `upstream body idle timeout after <ms>ms`
+  (non-stream -> 502 retryable; stream -> SSE `event: error`).
 - On network error/timeout (`status=0`, code `timeout` or `neterr`):
   increment `networkFailures`; log; if direct is still ahead and
   `networkFailures >= network_fail_limit` (3), jump straight to direct;
@@ -365,11 +375,18 @@ Transport list for one client request (when `proxy` is configured):
   rotation) → map to prompt-too-long 400.
 - On HTTP 429, or 403 whose body matches `/abuse|free tier|FreeTier/i`:
   if direct → break; else sleep 50 ms and rotate to the next transport with
-  the **same model**. Retry-After is ignored (no cooldown; `parseRetryAfter`
-  exists at line 528 but is unused).
-- On other `isRetryable` statuses `[0,403,408,409,425,428,429,500,502,503,504,529]`:
-  same rotate-or-break; direct failure breaks.
-- Any other non-2xx (e.g. 400 non-context, 401, 404): return error at once.
+  the **same model**. Quota 429 (`FreeUsageLimitError|free usage limit`) also
+  rotates the conversation SID before continuing (even on direct, so the next
+  client request uses a fresh SID). Retry-After is ignored (no cooldown;
+  `parseRetryAfter` 641–649 is unused).
+- On other `isRetryable` statuses `[0,408,409,425,428,429,500,502,503,504,529]`
+  (637–639; **403 removed**): same rotate-or-break; direct failure breaks.
+- Any other non-2xx (e.g. generic 403, 400 non-context, 401, 404): return error
+  at once.
+- Config numeric knobs are parsed with `cfgInt` (79–86): non-finite/zero/negative
+  values fall back or clamp to safe bounds. Live defaults: retries 10,
+  proxy_attempts 7 when proxy set (0 otherwise), attempt_timeout_ms 8000,
+  network_fail_limit 3, stream_idle_timeout_ms 120000.
 - 2xx: log attempt, return `{res, model, attempts}`.
 
 Rotation proof (2026-12-21): pinned exhausted exit `86.195.63.207` on attempt 1
@@ -386,35 +403,44 @@ requests) are provider-side, not quota: upstream was never reached.
 
 ---
 
-## 10. Error mapping (`upstreamErrorResponse` 694–718)
+## 10. Error mapping (`upstreamErrorResponse` 838–875)
 
 The bridge never emits `rate_limit_error` (Claude Code shows a "switch model"
 prompt for it) and never forwards upstream 429 as 429.
 
 | Condition | Client HTTP | Anthropic `error.type` | Headers | Message |
 |---|---|---|---|---|
-| Upstream 400 context error, or local byte cap exceeded | 400 | `invalid_request_error` | — | `prompt is too long: N tokens > M maximum` (N parsed from upstream or `ceil(bodyBytes/4)`; M parsed or `effectiveTokenLimit(model)`) |
-| All transports returned 429 (quota/overload) | 500 | `api_error` | `x-should-retry: true` | `upstream free-tier quota exhausted on every fresh proxy exit for <model>; retry shortly` |
-| Upstream 403, network error (`status=0`), or ≥500 | 500 (or upstream status if ≥500) | `api_error` | `x-should-retry: true` | `upstream <status or unreachable>: <detail ≤500 chars>` |
-| Other upstream 4xx (400 non-context, 401, 404, …) | same 4xx (502 if no status) | `api_error` | — | `upstream <status>: <detail>` |
-| Invalid JSON body | 400 | `invalid_request_error` | — | `invalid JSON body` |
+| Upstream 400 context error, or local byte cap exceeded | 400 | `invalid_request_error` | — | `prompt is too long: N tokens > M maximum` (N parsed from upstream or `max(ceil(bodyBytes/4), limit+1)`; M parsed or `effectiveTokenLimit(model)`) |
+| All transports returned 429 (quota or overload) | 500 | `api_error` | `x-should-retry: true` | quota: `upstream free-tier quota exhausted on every available transport for <model>; retry shortly`; overload: `upstream rate limited (429) for <model>: <detail>` |
+| Upstream 403 abuse/free-tier (retried) | 500 | `api_error` | `x-should-retry: true` | `upstream 403: <detail>` |
+| Upstream 403 generic (e.g. auth) | 403 | `permission_error` | — | `upstream 403: <detail>` |
+| Upstream 401 | 401 | `authentication_error` | — | `upstream 401: <detail>` |
+| Network error (`status=0`) or 5xx | 500 for network, upstream status for ≥500 | `api_error` | `x-should-retry: true` when `isRetryable(status)` | `upstream <status or unreachable>: <detail ≤500 chars>` |
+| Other upstream 4xx (400 non-context, 404, …) | same 4xx (502 fallback) | `invalid_request_error` for 400, else `api_error` | retry header only if `isRetryable(status)` | `upstream <status>: <detail>` |
+| Invalid JSON / body shape | 400 | `invalid_request_error` | — | `invalid JSON body`, `body must be a JSON object`, etc. |
 | Missing/bad auth | 401 | `authentication_error` | — | `bad or missing x-api-key` |
 | Stream breaks after SSE started | 200 (SSE open) | `api_error` (SSE `event: error`) | — | `stream broke: <err>` |
 | Stream breaks when client asked non-stream | 502 | `api_error` | `x-should-retry: true` | `stream broke: <err>` |
+| Upstream EOF without `finish_reason` | 200 SSE error / non-stream 502 | `api_error` | non-stream `x-should-retry: true` | `upstream stream ended before finish_reason` |
 
-Exact 500 body verified (Test 5):
-`{"type":"error","error":{"type":"api_error","message":"upstream free-tier quota exhausted on every fresh proxy exit for deepseek-v4.1-flash-free; retry shortly"}}`
-with `x-should-retry: true`.
+Exact quota 500 body verified on patched copy:
+`{"type":"error","error":{"type":"api_error","message":"upstream free-tier quota exhausted on every available transport for deepseek-v4.1-flash-free; retry shortly"}}`
+with `x-should-retry: true`. Generic 403 -> 403 `permission_error` no retry;
+`MOCK_401` -> 401 `authentication_error`; `MOCK_500` -> 500 retryable.
 
-Context-error parsing (`parseContextError` 538–559) recognizes:
+Context-error parsing (`parseContextError` 651–672) recognizes:
 - `(<N> tokens) ... context length (<M>)` → `{tokens:N, limit:M}`
 - `maximum context length is <M> tokens ... resulted in <N> tokens`
 - `context limit <M> tokens` ("Input too long: model context limit ...")
-- gateway "more tokens than this model's maximum context length" (numberless →
-  falls back to `ceil(bodyBytes/4)` / effective limit)
+- gateway "context length ... <N> tokens" (numberless fallback: `max(ceil(bodyBytes/4), limit+1)`)
 
-`isContextError` triggers on 400 + regex
-`/context length|context_length_exceeded|too long|too large|maximum context|more tokens than this model/i`.
+`isContextError` (674–678) triggers on 400 + regex
+`/context length|context_length_exceeded|maximum context|more tokens than this model|prompt is too long|input too long|context limit/i`.
+Generic `too long`/`too large` was deliberately removed so upstream 400s such as
+`tool name too long: maximum is 64 characters` stay `invalid_request_error`
+instead of triggering Claude Code context compaction. A verbose gateway context
+message containing `trace_id: ...` is not parsed as the limit because the token
+pattern requires a number followed by `tokens?`.
 
 ---
 
@@ -423,33 +449,45 @@ Context-error parsing (`parseContextError` 538–559) recognizes:
 **Streaming** (default; client `stream !== false`): HTTP 200
 `text/event-stream; charset=utf-8`, `Cache-Control: no-cache`,
 `Connection: keep-alive`. Event order:
-1. `message_start` with `msg_<24hex>`, echoed model, empty content,
-   usage zeros.
-2. Live text deltas: on first `delta.content`, `content_block_start`
+1. `message_start` with `msg_<24hex>`, echoed model, empty content, and
+   usage `{input_tokens: max(1, floor(bodyBytes/5.3)), output_tokens: 1}` (an
+   estimate so clients tracking context from `message_start` see nonzero input;
+   final exact usage replaces it).
+2. On reasoning deltas (`delta.reasoning_content` or `delta.reasoning`) before
+   any text, emit a throttled `event: ping` (at most once per 10 s) so long
+   reasoning does not trip client idle timeouts. Reasoning text is not exposed.
+3. Live text deltas: on first `delta.content`, `content_block_start`
    (index 0, text block) then `content_block_delta` (`text_delta`) per chunk.
-3. Tool calls are **not forwarded incrementally**: upstream `delta.tool_calls`
+4. Tool calls are **not forwarded incrementally**: upstream `delta.tool_calls`
    chunks (id, name, argument fragments) are accumulated and emitted at the
    end as complete blocks, each with `content_block_start` (type `tool_use`,
    id, unrenamed name, `input:{}`), one `content_block_delta`
    (`input_json_delta` carrying the full JSON arguments after unrenaming), and
    `content_block_stop`. Indices start at 1 if text was sent, else 0.
-4. `message_delta` with `stop_reason` and `usage`
+5. `message_delta` with `stop_reason` and exact `usage`
    `{input_tokens, output_tokens}` from upstream `usage` (the
    `stream_options.include_usage` final chunk).
-5. `message_stop`.
-Upstream `data: [DONE]` skipped; malformed lines skipped. Upstream finish
-reason mapping: `tool_calls` or any tool block → `tool_use`; `length` →
-`max_tokens`; else `end_turn`.
+6. `message_stop`.
+Parser flushes `TextDecoder` and processes any trailing buffer line without a
+newline before checking finish state. Upstream `data: [DONE]` skipped;
+malformed JSON lines skipped. If upstream stream ends without `finish_reason`
+(premature EOF), the stream emits SSE `event: error` (`api_error`,
+`upstream stream ended before finish_reason`) and closes without
+`message_stop`; a body stall emits `stream broke: ...`. Upstream finish-reason
+mapping (`mapFinish` 806–811): `tool_calls` or any tool block → `tool_use`;
+`length` → `max_tokens`; `content_filter`/`refusal` → `refusal`; else
+`end_turn`.
 
 **Non-streaming** (client `stream:false`): bridge swallows upstream SSE,
-collects text + tool calls, returns one JSON message:
-`{id: msg_<24hex>, type:"message", role:"assistant", model: echoed,
+collects text + tool calls, flushes trailing buffer, and returns one JSON
+message: `{id: msg_<24hex>, type:"message", role:"assistant", model: echoed,
 content:[text? , tool_use...], stop_reason, stop_sequence:null,
-usage:{input_tokens, output_tokens}}`.
+usage:{input_tokens, output_tokens}}`. Premature EOF without `finish_reason`
+returns 502 `api_error` + `x-should-retry: true` instead of a partial 200.
 
 ---
 
-## 12. Logging & telemetry (`attemptLog`/`log` 223–237)
+## 12. Logging & telemetry (`attemptLog`/`log` 248–268)
 
 Append-only `/opt/opencode-bridge/bridge.log`, ISO timestamps, never logs
 credentials, headers, or bodies.
@@ -462,11 +500,17 @@ credentials, headers, or bodies.
 ```
 
 - `kind=sticky` includes pinned test hooks (`sticky-pin`) in the Dec 21 log.
-- `code=` extraction (line 635, permanent improvement):
+- `/opt/opencode-bridge/bridge.log` is chmod 0600 at startup (best effort).
+- `code=` extraction (`callUpstream`, permanent improvement):
   `/"code"\s*:\s*"([^"]{1,64})"/` first, else
   `/"type"\s*:\s*"(?!error")([^"]{1,64})"/` (negative lookahead skips the
   Anthropic-style `{"type":"error",...}` wrapper so quota logs read
   `code=FreeUsageLimitError` instead of `code=error`).
+- Additional lines: `warn malformed tool arguments name=<upName≤64>` when a streamed
+  tool call's JSON arguments fail to parse (response still uses `{}`), and
+  `status=502 ... stream-broke model=... err=<name>` / `stream-incomplete
+  model=... bytes=...` for body/EOF failures. Request errors log status/model/
+  attempts; auth failures do not log the secret.
 - Startup line on stdout/journal: `opencode-bridge listening on
   http://<host>:<port> model=... chain=... proxy=on/off auth=on/off
   proxy_attempts=... timeout_ms=...`.
