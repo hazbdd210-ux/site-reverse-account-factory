@@ -1,6 +1,6 @@
 ---
 name: site-reverse-account-factory
-description: Reverse-engineer any website signup/login flow and produce a working Python account-creation automation (temp email, captcha, verify, save), plus optional post-signup API clients (e.g. TanStack Start/Seroval server functions, image generation/editing, credits), porting the flow to a hosted API (Cloudflare Pages Functions/Workers), and operating the local OpenCode free-gateway ↔ Anthropic bridge (opencode-bridge on :5052) for Claude Code with deepseek-v4.1-flash-free (1M-token UA lane, proxy rotation, quota/429 behavior, error mapping, test tooling). Use when the user asks to reverse a site for auto accounts, build an account factory, add features that use the created accounts, port signup automation, adapt an existing creator to a new domain, or work on the local opencode-bridge / Claude Code free-model gateway.
+description: Reverse-engineer any website signup/login flow and produce a working Python account-creation automation (temp email, captcha, verify, save), plus optional post-signup API clients (e.g. TanStack Start/Seroval server functions, image generation/editing, credits), porting the flow to a hosted API (Cloudflare Pages Functions/Workers), operating the local OpenCode free-gateway ↔ Anthropic bridge (opencode-bridge on :5052) for Claude Code with deepseek-v4.1-flash-free (1M-token UA lane, proxy rotation, quota/429 behavior, error mapping, test tooling), and building evidence-first REST/MCP/CLI bridges next to legacy/on-prem software with no usable API (vendored Bridge Anything workflow: REA data discovery, BRIDGE.md/UNKNOWNS.md/DATA-PROTECTION.md, read-only DB, guarded writes, contract-first adapters). Use when the user asks to reverse a site for auto accounts, build an account factory, add features that use the created accounts, port signup automation, adapt an existing creator to a new domain, work on the local opencode-bridge / Claude Code free-model gateway, or bridge an on-prem/legacy system (practice management, ERP, desktop database) to an app/agent via REST, MCP or CLI.
 ---
 
 # Site Reverse Account Factory
@@ -19,6 +19,9 @@ Turn any target site into a working auto-account creator. Output is production-r
 - User asks about `/opt/opencode-bridge`, Claude Code on OpenCode free models
   (`deepseek-v4.1-flash-free`), 1M-token prompts, or 429/quota/proxy rotation
   through the local Anthropic bridge
+- User needs data from legacy/on-prem software with no usable API (practice
+  management, dealer, tax/accounting, ERP, desktop DB) and wants a bridge,
+  REST API or MCP server for it (`references/bridge-anything/`)
 
 ## Hard constraints
 
@@ -146,6 +149,55 @@ Verified facts (full manual + evidence: `references/opencode-bridge.md`,
   wait ~22 min after a 429 storm; restore any temporary test hook and verify
   baseline.
 
+## Bridge Anything (bridges to legacy/on-prem software without an API)
+
+Different from `opencode-bridge` (API protocol translation): this workflow
+builds a typed bridge (REST + MCP + optional CLI) next to a legacy **system of
+record** — practice management, dealer, tax/accounting desktop apps, ERPs.
+Vendored upstream skill (MIT, Artesiana): `references/bridge-anything/SKILL.md`;
+integration notes: `references/bridge-anything-integration.md`. Requires REA
+tools (`npx rea-agents setup`, restart agent); if missing, load REA's
+`reverse-engineer-anything` skill.
+
+**Core rule:** evidence first. Every table, column, file, query and write path
+must trace to a schema dump, SQL string in an assembly, recorded diff/trace or
+vendor document; unverified items go to `UNKNOWNS.md`, never guessed. Keep
+`BRIDGE.md` (map + evidence), `UNKNOWNS.md` (question + probe) and
+`DATA-PROTECTION.md` (personal data, destinations, retention) from step 1.
+
+**Seven steps, each completion-gated:**
+1. **Right to analyse** — installation, authoriser, interoperability purpose,
+   vendor official options. Licensed/admin access only; work on a copy (test
+   install/restored backup/snapshot). Never bypass licence checks, DRM or
+   encrypted credentials — stop and ask the vendor/admin.
+2. **Find the data** — REA `inspect_desktop_application`, config/registry,
+   data-access code (`inspect_managed_artifact`, `open_binary`,
+   `analyze_javascript_application`, HAR + `inspect_web_network_capture`),
+   engine files; engine table in
+   `references/bridge-anything/references/find-the-data.md`.
+3. **Map each data area** — keys/IDs, deletion, change markers, encodings/code
+   tables, app write SQL confirmed by before/after diff of one UI action;
+   verify 3–5 records against the UI; mismatches → `UNKNOWNS.md`.
+4. **Choose access path per area** — vendor API → interface files →
+   read-only DB user → UI automation. Writes only via the app's own recorded
+   path (exact statements/order/transaction/sequence updates) or import
+   function; user approves `read` vs `read_write`.
+5. **Build the bridge** — contract first; layout `source/` (only layer touching
+   legacy), `service/` (logic), thin `rest.ts`/`mcp.ts`/`cli.ts`; anonymised
+   fixture tests; `dryRun`, idempotency key, confirmation/approval workflow and
+   append-only audit log on writes; localhost/practice-network bind, hashed
+   client keys, logs without field values, startup read-only-grant and
+   version-drift checks. Full rules:
+   `references/bridge-anything/references/bridge-blueprint.md`.
+6. **Connect the app** — typed client generated from `contract/` or MCP server
+   registration; app talks only to the bridge, never the legacy DB.
+7. **Share (optional)** — internal / open source / OpenCoupler (never submit a
+   listing without showing the user the full text and getting an explicit yes;
+   `references/bridge-anything/references/publish-to-opencoupler.md`).
+
+Legal/data-protection orientation (EU Art. 6/8, US §1201(f), GDPR, §203 StGB,
+HIPAA, fixtures/screenshots): `references/bridge-anything/references/legal-and-data-protection.md`.
+
 ## Brownfield mode (adding features to an existing creator)
 
 When the user already has a working account creator and asks for "use the code
@@ -201,6 +253,9 @@ defaults `accounts/` and `outputs/` next to itself.
 | Claude Code / Anthropic client on OpenCode free models (deepseek 1M, :5052) | Local Bun bridge `opencode-bridge`; UA `opencode/latest/3.0.0/cli`, 8 MB byte cap, 1,048,576 ctx (`references/opencode-bridge.md`) |
 | Upstream returns 429 `FreeUsageLimitError` | Check shape gate (session id/env/tools/stream) vs per-exit-IP quota (40 req/IP shared across free models) vs overload `server_error` 429; bridge rotates 7 sticky + rotating + direct, maps 429→500 `api_error` + `x-should-retry: true` (`references/opencode-bridge.md`) |
 | Claude Code exits locally with "Prompt is too long" near 1M | Set `CLAUDE_CODE_MAX_CONTEXT_TOKENS=2000000`, `CLAUDE_CODE_AUTO_COMPACT_WINDOW=1900000`, `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1` (`references/opencode-bridge.md`) |
+| App/agent needs data from legacy/on-prem software with no usable API (ERP, practice/dealer/tax desktop app) | Follow Bridge Anything 7-step workflow; evidence in `BRIDGE.md`, `UNKNOWNS.md`, `DATA-PROTECTION.md`; work on a copy; vendor API → interface files → read-only DB → UI automation (`references/bridge-anything/SKILL.md`) |
+| User wants an MCP server / REST bridge / CLI for an on-prem system | Contract-first bridge layout `source/` + `service/` + thin adapters; anonymised fixtures; guarded writes (`dryRun`, idempotency, approval, audit) (`references/bridge-anything/references/bridge-blueprint.md`) |
+| Publishing a legacy-software bridge to OpenCoupler | Map `BRIDGE.md` to listing fields; upsert private copy first; submit only after user confirms every statement (`references/bridge-anything/references/publish-to-opencoupler.md`) |
 
 ## Required reference files
 
@@ -210,6 +265,7 @@ defaults `accounts/` and `outputs/` next to itself.
 - Read `references/cloudflare-turnstile-camoufox.md` before writing a Turnstile solver.
 - Read `references/better-auth-otp.md` for passwordless OTP sites.
 - Read `references/opencode-bridge.md` for the complete local OpenCode free-gateway ↔ Anthropic bridge manual (topology, config, HTTP API, model/byte/token limits, translation, session ids, 9-transport rotation chain, error mapping, gateway UA lanes/shape gates, per-IP 40-request quota vs transient 429 walls, Claude Code setup/retry behavior, code map, operational checklist). Evidence appendices: `references/opencode-bridge-test-429.md` (Dec 21 429/rotation proof) and `references/opencode-bridge-test-quota.md` (Dec 22 per-IP vs global verdict).
+- Read `references/bridge-anything/SKILL.md` (+ `references/bridge-anything-integration.md`) when building a REST/MCP/CLI bridge to legacy/on-prem software without an API; details in `references/bridge-anything/references/{bridge-blueprint,find-the-data,legal-and-data-protection,publish-to-opencoupler}.md`.
 - Read `references/proxy-and-bridge.md` when the signup must run through a sticky proxy (includes live provider cheat-sheets: ipfoxy, op.wtf, aeon — URL shapes, sticky/geo usernames, burnt-IP rule, health probe; op.wtf section also feeds the opencode-bridge pool).
 - Read `references/tanstack-seroval-api.md` for post-signup / SPA server-function APIs.
 - Read `references/turnstile-remote-solver.md` when Turnstile must be solved by a remote browser service (VPS) or from a Cloudflare Worker.
