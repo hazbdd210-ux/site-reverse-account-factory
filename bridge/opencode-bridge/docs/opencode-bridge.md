@@ -1,0 +1,746 @@
+# opencode-bridge — complete manual (Anthropic ↔ OpenCode free gateway)
+
+Local Anthropic Messages API (`/v1/messages`) on `http://127.0.0.1:5052`
+that lets Claude Code run on OpenCode's free models (primary:
+`deepseek-v4.1-flash-free`, **true 1,048,576-token context** on the
+`opencode/latest/3.0.0/cli` User-Agent lane) with per-attempt residential
+proxy rotation. All facts below were measured/verified 2026-12-20 → 2026-12-22
+on VPS `root@ubuntu-32gb-hel1-2` (`46.62.152.43`, Ubuntu 26.04).
+
+**No secrets here.** `config.json` (mode 600) holds the real auth token and
+proxy password; docs/logs/reports must redact the proxy password as
+`op-...REDACTED...` and never print `auth_token`. Proxy URL shape only:
+`http://res-any-sid-<ID>:op-...REDACTED...@proxy.op.wtf:58996`.
+
+Companion files:
+- `assets/opencode-bridge/` — bundled exact copies of `bridge.mjs`, `run.sh`,
+  `config.example.json`, `opencode-bridge.service`, `claude-env.example.sh`,
+  `README.md`, and `FINDINGS.md` (see its `PROVENANCE.md`; no `config.json`)
+- `scripts/opencode_bridge_*.mjs` — quota/429 test scripts
+- `references/opencode-bridge-test-429.md` — full 429/rotation test report
+- `references/opencode-bridge-test-quota.md` — full per-IP vs global verdict report
+- `/opt/opencode-bridge/FINDINGS.md` (live copy) — raw measurement log and corrections
+- `/opt/opencode-bridge/README.md` (live copy) — short setup + behavior summary
+- `/tmp/1m-hunt-results.md` — full 1M-token avenue tables (ephemeral)
+- Provider proxy cheat-sheets: `references/proxy-and-bridge.md`
+
+---
+
+## 1. Topology, service, files
+
+| Item | Value |
+|---|---|
+| Host | `root@ubuntu-32gb-hel1-2` (public IP `46.62.152.43`, Ubuntu 26.04) |
+| Install dir | `/opt/opencode-bridge/` (`/root/opencode-bridge` symlink → same dir) |
+| Entrypoint | `run.sh`: `cd /opt/opencode-bridge && exec env BUN_BE_BUN=1 /root/.opencode/bin/opencode /opt/opencode-bridge/bridge.mjs` |
+| Runtime | **Bun bundled inside the opencode binary** (`BUN_BE_BUN=1`). The gateway fingerprints TLS/HTTP; a plain node/curl/Go client must emulate Bun's ClientHello or get rejected. |
+| Listener | `0.0.0.0:5052` (`Bun.serve`, `idleTimeout: 255` s) |
+| Service | systemd `opencode-bridge.service` (enabled, `Restart=always`); `systemctl status|restart opencode-bridge` |
+| Log | `/opt/opencode-bridge/bridge.log` (append-only; no secrets, headers or bodies) |
+| Config | `/opt/opencode-bridge/config.json` (chmod 600, 836 bytes; **never commit/zip/print**) |
+| Config template | `/opt/opencode-bridge/config.example.json` (placeholders) |
+| Source | `/opt/opencode-bridge/bridge.mjs` (1,016 lines, ~39.7 KB) |
+| Snapshot | `/opt/opencode-bridge/bridge-files.zip` (~17.5 KB, sanitized, config.json excluded; packaged Dec 21 20:11, **predates** the 22:01 attempt-log regex fix and later FINDINGS edits — repackage before restoring from it) |
+| Bundled copies | `assets/opencode-bridge/` in this skill holds current sanitized copies of `bridge.mjs`, `run.sh`, `config.example.json`, `opencode-bridge.service`, `claude-env.example.sh`, `README.md`, `FINDINGS.md` (no `config.json`; see its `PROVENANCE.md`) |
+| Findings | `/opt/opencode-bridge/FINDINGS.md` (21 sections, updated 2026-12-22) |
+| Docs | `/opt/opencode-bridge/README.md` |
+
+### Service commands
+
+```sh
+systemctl status opencode-bridge
+systemctl restart opencode-bridge
+tail -f /opt/opencode-bridge/bridge.log
+curl -s http://127.0.0.1:5052/health
+```
+
+---
+
+## 2. Claude Code setup
+
+Use env vars; **do not overwrite `/root/.claude/settings.json`** (it points at
+another provider). For isolated tests use `CLAUDE_CONFIG_DIR=/tmp/<dir>` with a
+mode-600 `settings.json` (it contains the auth token — never `cat` it).
+`/tmp/ccbridge/settings.json` points at port 5099 (stale — do not use);
+`/tmp/cc429/settings.json` points at 5052 and holds the auth token.
+
+```sh
+export ANTHROPIC_BASE_URL=http://127.0.0.1:5052
+export ANTHROPIC_AUTH_TOKEN=<auth_token from config.json>
+export ANTHROPIC_API_KEY=<same value>
+export ANTHROPIC_MODEL=deepseek-v4.1-flash-free
+export ANTHROPIC_SMALL_FAST_MODEL=deepseek-v4.1-flash-free
+export CLAUDE_CODE_MAX_CONTEXT_TOKENS=2000000
+export CLAUDE_CODE_AUTO_COMPACT_WINDOW=1900000
+export CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1
+export CLAUDE_CODE_MAX_OUTPUT_TOKENS=32000
+export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1
+```
+
+**Why 2,000,000 / 1,900,000 when the model max is 1,048,576?** Claude Code
+pre-checks the prompt locally with a rough `bytes/4` estimate and exits
+immediately ("Prompt is too long", no HTTP call) if the estimate exceeds
+`CLAUDE_CODE_MAX_CONTEXT_TOKENS`. Realistic English on the 3.0.0 lane is
+~5.32 bytes/token, so a 5.4 MB prompt (~1.02M real tokens) is estimated
+locally at ~1.35M. The 2M client window lets it through; the bridge's 8 MB byte
+gate and the gateway's real 1,048,576-token max still enforce the truth.
+
+Verified E2E: Claude Code 2.1.353, 5.4 MB realistic-English prompt
+(5,400,094 chars) → HTTP 200, `in=1,026,078 tokens`, reply `PONG`, exit 0,
+bridge log `status=200 ms=88947 ... attempts=3 bytes=5453641 in=1026078 out=43`.
+Tool-calling E2E (`--permission-mode bypassPermissions`, list `/etc`, read
+`/etc/hostname`, `wc -l /etc/passwd`, say DONE): exit 0 in 45 s, 3 requests,
+all `attempt 1/9 kind=sticky status=200`.
+
+Benign log line: `[claude-code:unrecognized_model] {"model":"deepseek-v4.1-flash-free",...}`
+— the free model id is not in Claude Code's registry.
+
+Claude Code session identity (used by bridge for upstream session caching):
+header `x-claude-code-session-id`; `metadata.user_id` JSON contains
+`session_id`.
+
+---
+
+## 3. Config reference (`config.json`, mode 600)
+
+| Key | Current value | Meaning in code |
+|---|---|---|
+| `port` | `5052` | Listen port |
+| `hostname` | `0.0.0.0` | Listen address |
+| `upstream` | `https://opencode.ai/inference/openai/v1` | Trailing slashes stripped; calls `${UPSTREAM}/chat/completions` |
+| `model` | `deepseek-v4.1-flash-free` | Default route + fallback for unknown requested model |
+| `models` | 10 ids (below) | Allow-list used by `/v1/models`, `pickModel`, health maps |
+| `proxy` | `http://res-any-sid-<ID>:op-...REDACTED...@proxy.op.wtf:58996` | Base proxy URL; rotating (no sid) is used as-is; fresh sticky replaces `-sid-.*` |
+| `auth_token` | `<redacted, 40 chars>` | Required on all endpoints except `/health` (via `x-api-key` or `Authorization: Bearer`) |
+| `project_id` | `<opencode-project-id>` | Sent as `x-opencode-project` (40-hex) |
+| `cwd` | `/root` | Working directory in the `<env>` system block |
+| `retries` | `10` | `MAX_ATTEMPTS` cap (transports usually 9, so 9) |
+| `proxy_attempts` | `7` | Number of fresh sticky transports before rotating + direct |
+| `default_cooldown_ms` | `900000` | **Present but unused** by bridge.mjs (no cooldown logic) |
+| `attempt_timeout_ms` | `8000` | Base header-arrival timeout; scaled by body size |
+| `network_fail_limit` | `3` | After N network failures, skip remaining proxy exits → direct |
+| `user_agent` | `opencode/latest/3.0.0/cli` | Upstream `User-Agent`; **gateway lane selector** (critical) |
+
+Models list (order as in config):
+`flint-v1.1-free`, `iceman-free`, `nemotron-3.5-lightning-free`,
+`subq-savant-1.4-free`, `deepseek-v4.1-flash-free`, `big-pickle`,
+`mimo-v2.6-flash-free`, `hy4-flash-free`, `muse-ember-1.1-free`,
+`nemotron-3.5-super-vl-free`.
+
+Code defaults if keys are missing: port 5052, host 127.0.0.1, model as above,
+auth empty (no auth), retries 10, proxy_attempts 7, attempt_timeout_ms 8000,
+network_fail_limit 3, UA `opencode/latest/3.0.0/cli`, `project_id` `global`,
+`cwd` `/root`.
+
+`config.example.json` replaces secrets with `<ID>`, `<password>`,
+`<bridge-auth-token>`. Never bundle `config.json` into shareable archives.
+
+---
+
+## 4. HTTP API surface
+
+Handled in `Bun.serve.fetch` (`bridge.mjs` 721–1010).
+
+| Route | Auth | Behavior |
+|---|---|---|
+| `GET /health` | **No** (checked before auth) | JSON: `{ok, model, models[], proxy:bool, auth:bool, proxy_attempts, attempt_timeout_ms, byte_caps{}, effective_token_limits{}}`. Does **not** expose `user_agent`. |
+| `POST /v1/messages` and `/messages` | Yes | Anthropic Messages API; streaming (SSE) by default, non-stream if `stream:false` |
+| `POST /v1/messages/count_tokens` and `/messages/count_tokens` | Yes | `{input_tokens: max(1, floor(JSON.stringify(body).length / 5.3))}` (calibrated to 3.0.0 cl100k lane; not exact for symbol-dense text) |
+| `GET /v1/models` | Yes | `{object:"list", data:[{id, display_name, description:"OpenCode free model <id>", object:"model"}]}` |
+| anything else | Yes (if AUTH) | 404 `not_found_error` "not found" |
+
+Auth check: `x-api-key` or `Authorization: Bearer <token>` must equal
+`auth_token`; failure → 401 `authentication_error` "bad or missing x-api-key".
+Note `/health` bypasses auth, so keep port 5052 firewalled/local-only.
+
+Error envelope (all bridge-generated errors): Anthropic shape
+`{"type":"error","error":{"type":"<type>","message":"<msg>"}}`.
+
+---
+
+## 5. Model limits (per-model tables in bridge.mjs 83–133)
+
+`OUTPUT_CAP` → `max_completion_tokens` clamp; `CONTEXT_LIMIT` → compaction
+ceiling; `BYTE_CAP` → local body-byte gate; `effective_token_limit =
+min(context_limit, floor(byte_cap/4))` (advertised to Claude Code in health
+and used as the max in local "prompt is too long" errors).
+
+| Model | Output cap | Context limit | Byte cap | Effective token limit |
+|---|---|---|---|---|
+| `deepseek-v4.1-flash-free` | 32,000 | **1,048,576** | 8,000,000 | 1,048,576 |
+| `big-pickle` | 32,000 | 200,000 | 200,000 | 50,000 |
+| `mimo-v2.6-flash-free` | 32,000 | 200,000 | 200,000 | 50,000 |
+| `hy4-flash-free` | 65,536 | 200,000 | 200,000 | 50,000 |
+| `flint-v1.1-free` | 262,144 | 262,144 | 4,000,000 | 262,144 |
+| `iceman-free` | 262,144 | 262,144 | 4,000,000 | 262,144 |
+| `nemotron-3.5-lightning-free` | 262,144 | 262,144 | 4,000,000 | 262,144 |
+| `muse-ember-1.1-free` | 270,000 | 1,048,576 | 200,000 | 50,000 |
+| `nemotron-3.5-super-vl-free` | 131,072 | 1,048,576 | 200,000 | 50,000 |
+| `subq-savant-1.4-free` | 4,194,304 | 4,194,304 | 8,000,000 | 2,000,000 |
+
+Defaults for unlisted models: output 200,000, context 200,000, byte cap
+200,000. All ten free models work through `/v1/models`.
+
+Measured gateway truth (2026-12-21):
+- `deepseek-v4.1-flash-free`: **1,048,576 tokens** (upstream errors:
+  "maximum context length is 1048576 tokens ... resulted in 1400642 tokens";
+  "Input too long: model context limit 1048576 tokens exceeded"; 3.0.0 lane
+  accepted 1,035,946 realistic-English tokens and rejected 1,052,592).
+  Catalog advertises 200,000 (free-tier metadata); paid siblings list
+  1,000,000; third-party listings 1,048,576 for the underlying model.
+- `flint-v1.1-free`: 262,144 (2 MB → upstream 400 at 400,614 tokens; 1 MB →
+  200 at 200,514).
+- `subq-savant-1.4-free`: 5,000,000-byte body → 200 at 1,001,190 tokens.
+- Small unmeasured free models keep the conservative 200,000-byte pre-check.
+
+**Local byte gate** (before any upstream call, line 796): if
+`Buffer.byteLength(JSON.stringify(openAIPayload)) > byteCapFor(requestedModel)`
+→ log `too-long bytes=X/Y model=...` and return 400 `invalid_request_error`
+`prompt is too long: ceil(bytes/4) tokens > effectiveTokenLimit maximum`.
+Oversized rejected requests never reach upstream and **do not burn quota**.
+
+---
+
+## 6. Model routing (strict same-model, echo requested)
+
+`pickModel(body)` (242–259): candidates are `requested`,
+`requested` minus `opencode/` prefix, that with `:`→`-`, last path segment,
+that with `:`→`-`. First candidate present in `MODELS` becomes route; if none
+match, route defaults to `MODEL` (deepseek). The **exact requested string is
+echoed** in every response (`echoModel`). Aliases such as
+`deepseek-v4.1-flash:free` or `opencode/deepseek-v4.1-flash-free` route to
+deepseek and are echoed verbatim. The bridge **never switches models** on
+quota/failure; it rotates exit IPs and retries the same model.
+
+---
+
+## 7. Request translation (Anthropic → OpenAI, `toOpenAI` 410–504)
+
+Upstream body shape: `{model, messages, stream:true, stream_options:{include_usage:true}, tools?, tool_choice?, max_completion_tokens?, temperature?, top_p?, stop?}`.
+Note: upstream `stream:true` is **always** set, even when the client asked for
+`stream:false`; the bridge buffers SSE and returns a normal JSON message.
+
+**System / env block** (271–281): top-level `body.system` (string or text
+blocks) becomes the first `{role:"system"}` message. If it does not match
+`/<env>[\s\S]*Working directory:/`, the bridge appends:
+
+```
+<env>
+  Working directory: /root
+  Workspace root folder: /root
+  Is directory a git repo: no
+  Platform: linux
+</env>
+```
+
+`<env>` + `Working directory:` is a hard gateway shape gate. `role:"system"`
+messages inside `body.messages` pass through raw (no env append).
+
+**Messages**:
+- string content → unchanged `{role, content}`.
+- array blocks:
+  - `tool_result` blocks → optional user text message first (if any text),
+    then one `{role:"tool", tool_call_id: tr.tool_use_id, content}` per result
+    (array content flattened to text; non-string JSON-stringified).
+  - assistant `tool_use` blocks → `{role:"assistant", content: text|null,
+    tool_calls:[{id: id or call_<12hex>, type:"function", function:{name,
+    arguments: JSON.stringify(input)}}]}`.
+  - `image` blocks with `source.data` → OpenAI multimodal `image_url` data URL
+    (`data:<media_type>;base64,...`).
+  - plain text blocks → joined text.
+- Other Anthropic-only fields (`thinking`, `cache_control`, etc.) are dropped.
+
+**Tools** (`buildTools` 338–408):
+- A tool named `read` (case-insensitive, first one) is sent upstream as
+  `read`; `bash` likewise. If either is missing, bridge appends a neutral
+  `DUMMY_READ` (`{path:string}`, required `["path"]`, `additionalProperties:false`)
+  or `DUMMY_BASH` (`{command:string}`, required `["command"]`,
+  `additionalProperties:false`) with descriptions — the gateway requires both
+  names and neutral schemas.
+- Every other tool is renamed `t_` + hex of the original name (anti-Claude-Code
+  tool-shape filter).
+- Schema property renames: `file_path→path`, `old_string→oldString`,
+  `new_string→newString`, `replace_all→replaceAll`,
+  `notebook_path→notebookPath` (also rewritten in `required` arrays).
+- Assistant `tool_calls` names are renamed on the way up; tool-call names and
+  argument keys are renamed back on the response.
+- `tool_choice`: `{type:"any"}`→`"required"`, `{type:"tool",name}`→
+  `{type:"function",function:{name:<renamed>}}`, `{type:"auto"}`→`"auto"`;
+  other values omitted.
+- `max_tokens` → `max_completion_tokens = min(max_tokens, outputCapFor(route))`;
+  `temperature`, `top_p`, `stop_sequences→stop` passed when present.
+
+**Upstream request headers** (`upstreamHeaders` 507–522):
+`Authorization: Bearer public` (the free-tier gateway credential, not a
+secret), `Content-Type: application/json`, `User-Agent: <config.user_agent>`,
+`x-opencode-client: cli`, `x-opencode-project: <project_id>`,
+`x-opencode-session`, `x-opencode-session-id`, `x-session-affinity`,
+`x-session-id` (all four equal to the same `ses_...` id), plus
+`Connection: close`. Fetch also sets `keepalive:false` so Bun opens a fresh
+TLS connection per attempt (required for proxy exit rotation).
+
+---
+
+## 8. Session IDs & conversation caching
+
+**Exact CLI algorithm** (`sessionID()` 139–155, reverse-engineered from the
+opencode binary function X5):
+
+```
+B62 = 0-9 A-Z a-z
+o = BigInt(Date.now()) * 0x1000n + BigInt(seq)      # seq 1..63 per ms
+a = ~o                                               # bitwise NOT
+hex = 6 bytes of (a >> 40, 32, 24, 16, 8, 0) & 0xff, lowercase, 2 digits each
+id = "ses_" + hex + 14 random base62 chars
+```
+
+Bridge keeps `lastMs/seq`; after 63 ids in one ms it advances `lastMs` by 1
+ms and resets `seq=1`. Result: `ses_` + 12 hex + 14 base62.
+
+**Shape-gate trap:** a naive id such as `"ses_" + Date.now().toString(16) +
+random base62` or hex-uppercase random is deterministically rejected with
+HTTP 429 `FreeUsageLimitError` — identical body to quota exhaustion. Any test
+must use the real algorithm (probes that use `~BigInt(Date.now())*0x1000n + 1n`
+are accepted; the counter matters only for CLI realism, bridge emulates it).
+When a test returns 429 on request #1, hash the body and verify the session
+id shape/tools/env block before blaming quota.
+
+**Conversation key** (`conversationKey` 189–205) picks a stable upstream
+session id per Claude Code conversation (so prompt caching works across turns
+while exit IP rotates per attempt):
+1. header `x-claude-code-session-id` → `cc:<value>`
+2. `metadata.user_id`: `_session_<uuid>` regex, else JSON with `session_id`
+3. fallback: FNV-1a of first 2,000 chars of system text + NUL + first 2,000
+   chars of first message text → `conv:<hash>`
+
+Cache `sessions` is a Map capped at `SESSION_KEEP=256`; hits are moved to the
+end, oldest key evicted. Session id is per client request, reused across
+upstream attempts of that request.
+
+---
+
+## 9. Attempt chain, proxy rotation, timeouts (`callUpstream` 590–664)
+
+Transport list for one client request (when `proxy` is configured):
+
+```
+[ sticky × proxy_attempts (7) , rotating (1) , direct (1) ]  = 9 transports
+```
+
+- `freshStickyProxy()`: parses `CFG.proxy`, strips `-sid-.*` from username,
+  appends `-sid-` + random base62(12). Each fresh sticky sid = new exit IP.
+- `rotating`: base proxy URL unchanged (no sid) = provider rotating exit.
+- `direct`: no proxy → VPS public IP (`46.62.152.43`).
+- `MAX_ATTEMPTS = retries` (10) caps loop; with 9 transports it runs ≤9.
+- Per-attempt timeout (`attemptTimeoutFor` 568–570):
+  `min(180_000, attempt_timeout_ms + ceil(bodyBytes/100_000)*2000)` ms.
+  Abort timer only guards **response header arrival**; cleared as soon as
+  headers arrive so long streams are not cut. (1M-token 5.5 MB request takes
+  10–90 s to start responding; base 8 s would abort it.)
+- On network error/timeout (`status=0`, code `timeout` or `neterr`):
+  increment `networkFailures`; log; if direct is still ahead and
+  `networkFailures >= network_fail_limit` (3), jump straight to direct;
+  otherwise sleep 50 ms and continue. A network error on direct ends loop.
+- On HTTP `isContextError` (400 + context wording): stop immediately (no
+  rotation) → map to prompt-too-long 400.
+- On HTTP 429, or 403 whose body matches `/abuse|free tier|FreeTier/i`:
+  if direct → break; else sleep 50 ms and rotate to the next transport with
+  the **same model**. Retry-After is ignored (no cooldown; `parseRetryAfter`
+  exists at line 528 but is unused).
+- On other `isRetryable` statuses `[0,403,408,409,425,428,429,500,502,503,504,529]`:
+  same rotate-or-break; direct failure breaks.
+- Any other non-2xx (e.g. 400 non-context, 401, 404): return error at once.
+- 2xx: log attempt, return `{res, model, attempts}`.
+
+Rotation proof (2026-12-21): pinned exhausted exit `86.195.63.207` on attempt 1
+→ log `upstream-attempt 1/9 kind=sticky status=429 ... code=FreeUsageLimitError`
+→ `attempt 2/9 kind=sticky status=200` → client HTTP 200, `attempts=2`.
+Network-error rotation observed on the 4.5 MB request: attempt 1 `neterr`
+(32 s) → attempt 2 sticky 200.
+
+Observed proxy behavior (op.wtf): fresh sticky sids gave 5/5 unique exits in
+pre-flight, 60+ unique in Test 1, 99 unique in Test 6 (~160+ distinct across
+tests, essentially no repeats); rotating exit observed `2.120.253.52`;
+direct exit `46.62.152.43`. Occasional proxy tunnel 502s (~1–2 per 100
+requests) are provider-side, not quota: upstream was never reached.
+
+---
+
+## 10. Error mapping (`upstreamErrorResponse` 694–718)
+
+The bridge never emits `rate_limit_error` (Claude Code shows a "switch model"
+prompt for it) and never forwards upstream 429 as 429.
+
+| Condition | Client HTTP | Anthropic `error.type` | Headers | Message |
+|---|---|---|---|---|
+| Upstream 400 context error, or local byte cap exceeded | 400 | `invalid_request_error` | — | `prompt is too long: N tokens > M maximum` (N parsed from upstream or `ceil(bodyBytes/4)`; M parsed or `effectiveTokenLimit(model)`) |
+| All transports returned 429 (quota/overload) | 500 | `api_error` | `x-should-retry: true` | `upstream free-tier quota exhausted on every fresh proxy exit for <model>; retry shortly` |
+| Upstream 403, network error (`status=0`), or ≥500 | 500 (or upstream status if ≥500) | `api_error` | `x-should-retry: true` | `upstream <status or unreachable>: <detail ≤500 chars>` |
+| Other upstream 4xx (400 non-context, 401, 404, …) | same 4xx (502 if no status) | `api_error` | — | `upstream <status>: <detail>` |
+| Invalid JSON body | 400 | `invalid_request_error` | — | `invalid JSON body` |
+| Missing/bad auth | 401 | `authentication_error` | — | `bad or missing x-api-key` |
+| Stream breaks after SSE started | 200 (SSE open) | `api_error` (SSE `event: error`) | — | `stream broke: <err>` |
+| Stream breaks when client asked non-stream | 502 | `api_error` | `x-should-retry: true` | `stream broke: <err>` |
+
+Exact 500 body verified (Test 5):
+`{"type":"error","error":{"type":"api_error","message":"upstream free-tier quota exhausted on every fresh proxy exit for deepseek-v4.1-flash-free; retry shortly"}}`
+with `x-should-retry: true`.
+
+Context-error parsing (`parseContextError` 538–559) recognizes:
+- `(<N> tokens) ... context length (<M>)` → `{tokens:N, limit:M}`
+- `maximum context length is <M> tokens ... resulted in <N> tokens`
+- `context limit <M> tokens` ("Input too long: model context limit ...")
+- gateway "more tokens than this model's maximum context length" (numberless →
+  falls back to `ceil(bodyBytes/4)` / effective limit)
+
+`isContextError` triggers on 400 + regex
+`/context length|context_length_exceeded|too long|too large|maximum context|more tokens than this model/i`.
+
+---
+
+## 11. Response translation (OpenAI SSE → Anthropic)
+
+**Streaming** (default; client `stream !== false`): HTTP 200
+`text/event-stream; charset=utf-8`, `Cache-Control: no-cache`,
+`Connection: keep-alive`. Event order:
+1. `message_start` with `msg_<24hex>`, echoed model, empty content,
+   usage zeros.
+2. Live text deltas: on first `delta.content`, `content_block_start`
+   (index 0, text block) then `content_block_delta` (`text_delta`) per chunk.
+3. Tool calls are **not forwarded incrementally**: upstream `delta.tool_calls`
+   chunks (id, name, argument fragments) are accumulated and emitted at the
+   end as complete blocks, each with `content_block_start` (type `tool_use`,
+   id, unrenamed name, `input:{}`), one `content_block_delta`
+   (`input_json_delta` carrying the full JSON arguments after unrenaming), and
+   `content_block_stop`. Indices start at 1 if text was sent, else 0.
+4. `message_delta` with `stop_reason` and `usage`
+   `{input_tokens, output_tokens}` from upstream `usage` (the
+   `stream_options.include_usage` final chunk).
+5. `message_stop`.
+Upstream `data: [DONE]` skipped; malformed lines skipped. Upstream finish
+reason mapping: `tool_calls` or any tool block → `tool_use`; `length` →
+`max_tokens`; else `end_turn`.
+
+**Non-streaming** (client `stream:false`): bridge swallows upstream SSE,
+collects text + tool calls, returns one JSON message:
+`{id: msg_<24hex>, type:"message", role:"assistant", model: echoed,
+content:[text? , tool_use...], stop_reason, stop_sequence:null,
+usage:{input_tokens, output_tokens}}`.
+
+---
+
+## 12. Logging & telemetry (`attemptLog`/`log` 223–237)
+
+Append-only `/opt/opencode-bridge/bridge.log`, ISO timestamps, never logs
+credentials, headers, or bodies.
+
+```
+<iso> upstream-attempt <i>/<total> kind=<sticky|rotating|direct> status=<code> ms=<n>[ code=<Type>]
+<iso> status=200 ms=<n> <requestedModel> attempts=<n> bytes=<n> [in=<n> out=<n>]
+<iso> status=500 ms=<n> error status=<upstreamStatus> model=<model> attempts=<n>
+<iso> status=400 ms=<n> too-long bytes=<bodyBytes>/<cap> model=<model>
+```
+
+- `kind=sticky` includes pinned test hooks (`sticky-pin`) in the Dec 21 log.
+- `code=` extraction (line 635, permanent improvement):
+  `/"code"\s*:\s*"([^"]{1,64})"/` first, else
+  `/"type"\s*:\s*"(?!error")([^"]{1,64})"/` (negative lookahead skips the
+  Anthropic-style `{"type":"error",...}` wrapper so quota logs read
+  `code=FreeUsageLimitError` instead of `code=error`).
+- Startup line on stdout/journal: `opencode-bridge listening on
+  http://<host>:<port> model=... chain=... proxy=on/off auth=on/off
+  proxy_attempts=... timeout_ms=...`.
+
+---
+
+## 13. Gateway rules (`opencode.ai/inference`, measured 2026-12-21/22)
+
+### Endpoint & auth
+
+- Working endpoint: `POST https://opencode.ai/inference/openai/v1/chat/completions`,
+  `Authorization: Bearer public`, `Content-Type: application/json`.
+- Also 200 at 1M tokens: `/inference/v1/chat/completions`,
+  `/zen/v1/chat/completions` (with or without `Authorization: Bearer public`).
+- `/zen/openai/...` and `/zen/anthropic/...` → 405.
+- `/inference/anthropic/v1/messages` accepts a native Anthropic body
+  (`x-api-key: public`, tiny body → 200); an OpenAI-shaped body with
+  `stream_options` → 400 "stream_options: requires a native Anthropic Messages
+  target". A 1M-token native Anthropic body was **not confirmed** (two proxy
+  ECONNRESETs).
+- `stream:false` on chat completions → **429 `FreeUsageLimitError` on fresh
+  exits**, so `stream:true` is mandatory.
+- Alternate model ids: paid `deepseek-v4.1-flash` / `-fast` / `-ultra-fast` /
+  `deepseek-v4-pro` require an account key (401 Missing API key);
+  `deepseek-v4-flash-free` and invented aliases → 400 "Model is unavailable";
+  only `deepseek-v4.1-flash-free` works with `Bearer public`.
+
+### User-Agent version ladder (the 1M lever)
+
+The gateway routes by UA version (`opencode/<channel>/<version>/cli`).
+
+| UA version(s) | Lane / behavior |
+|---|---|
+| `1.0.0`, `0.0.1` | 426 `UpgradeRequired` "Update OpenCode to the latest version to use free models." |
+| `1.18.0`, `1.19.0`, `2.0.0`, `2.1.4`, `2.5.0`, `2.6.4`, `2.6.5`, `2.6.7`, `2.7.0` | DeepSeek-tokenizer lane. Punctuation filler reaches 200 at 1,048,177–1,048,243 tokens; realistic English is cut off by a gateway "run compaction" 400 above ~1.4 MB (1.4 MB → 200 at 263,819 tokens; 1.5 MB → 400) regardless of metadata/tail padding, structure, gzip. |
+| `2.6.6`, `latest`, bare `opencode/cli`, no UA | 200,000-byte plain JSON body cap: 199,997 bytes → 200; 200,002 → 429 `FreeUsageLimitError` on deepseek. |
+| `2.8.0` | ECONNRESET on both attempts (proxy hop; unresolved). |
+| **`3.0.0`** | **cl100k-like lane — production UA.** 1M punct → 200 at 931,906 tokens. Realistic English: 1.5 MB → 200 (282,703); 2.5 MB → 200 (470,909); 5.4 MB → 200 (1,018,315); 5.5 MB → 200 (**1,035,946**, 98.8% of max); 5.6 MB → 400 `context_length_exceeded`. Response id `chatcmpl-<32 hex>`, usage has `cache_write` fields, model reported `deepseek-v4.1-flash-free`, `billing_source` free. |
+
+Notes:
+- Update API (`https://opencode.ai/update/api/latest/cli/npm?current=0.0.0`)
+  still reports latest 2.6.6 (minimum false), yet 3.0.0 is accepted and routed
+  to the better lane. Community bridges (azrinaldi/opencode-free-bridge,
+  bigdata2211it-web/opencode-free-proxy, TiaraBasori/OpenCode2API,
+  FishBottle7/opencode2dsh, Alishahryar1/free-claude-code) use UAs
+  1.15.0–2.0.32 / dynamic 2.6.6; none documents 3.0.0.
+- Token accounting: filler `~!@#$%^&*()` (11 chars) ≈ 9 tokens on DeepSeek lane
+  (1.22 bytes/token), ≈ 7.3 tokens on 3.0.0 cl100k lane. Realistic English
+  prose ≈ 5.32 bytes/token cl100k (5,515,244-byte body → 1,035,946 tokens;
+  JSON overhead/escaping included). `count_tokens` divides by 5.3.
+- `stream:false` 429, `stream_options` removal, `include_usage:false`,
+  `max_completion_tokens:32000`, `Accept: text/event-stream`, `n:2`, query
+  params, extra headers, alternate endpoints and JSON-structure tricks did not
+  raise the limit; only the UA version did. `metadata.padding` is dropped
+  before upstream (prompt_tokens=379) though the gateway receives the body.
+  gzip request bodies accepted; zstd → 415; chunked TE no bypass.
+
+### Shape gates (all must hold)
+
+1. **TLS/HTTP fingerprint must be Bun's** — run under the opencode binary's
+   bundled Bun (`BUN_BE_BUN=1 /root/.opencode/bin/opencode ...`). Replaying
+   captured bodies via curl/Python/Go gets 429.
+2. **Session id valid CLI shape** — `ses_` + 12 hex (inverted
+   `Date.now()*0x1000n+seq`) + 14 base62. Malformed → deterministic 429
+   `FreeUsageLimitError`. Counter low 12 bits 1..63 per ms.
+3. **System block contains `<env>` + `Working directory:`** — full four-line
+   block recommended (bridge sends `Workspace root folder`,
+   `Is directory a git repo: no`, `Platform: linux`).
+4. **Tools list includes `read` and `bash` with neutral schemas**
+   (`read{path}`, `bash{command}`; no `file_path`). Missing tools / Claude-style
+   shapes → 429: `read`/`Read{file_path}`, `edit`/`Edit{old_string|new_string}`,
+   `ReportFindings`+`ScheduleWakeup` pair, or the full Claude tool set as-is.
+   Bridge renames non-core tools to `t_<hex>` and renames properties.
+5. **`stream:true`** required.
+6. The 429 produced by any shape failure is `FreeUsageLimitError` — the same
+   body as quota exhaustion. Never diagnose quota from request #1 without
+   checking shape (valid session id, env block, tools, body hash).
+
+### Two distinct 429 bodies (both HTTP 429)
+
+```
+Quota:    {"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode."}}
+          + Retry-After ~3600–4500 s
+Overload: {"error":{"type":"server_error","message":"The inference service is overloaded. Please try again later."}}
+          (transient; seen once, Test 6 #86; next fresh-IP request 200; not quota)
+```
+
+Only `FreeUsageLimitError` with a Retry-After signals quota. The bridge maps
+any upstream 429 (both kinds) to 500 `api_error` + `x-should-retry: true`.
+
+### Quota semantics (verified 2026-12-22, supersedes earlier per-model/per-session guesses)
+
+- **Per exit IP: exactly 40 requests per window, shared across all free
+  models.** Fixed IP `88.165.115.171` (sid `82901c1f967a951d`): 40×200
+  (05:41:32.730–05:44:53Z), **#41 at 05:44:56.452Z → 429 `FreeUsageLimitError`,
+  `retry-after: 4406`**. On that exhausted IP, flint → 429 (`retry-after: 4117`)
+  and iceman → 429 (`retry-after: 3608`); fresh IPs returned 200 for flint
+  (`185.165.251.247`) and iceman (`92.208.176.224`).
+- **Not per model, not per session id, not per project id, not per account**:
+  - 40 random 40-hex project ids on one exit still hit the 40 cap.
+  - One pinned fresh IP (`86.135.3.182`, sid `0f63f94de0de5be8`) served
+    deepseek → flint → iceman → nemotron-lightning sequentially, all 200.
+  - 4 models × 5 fresh IPs = 20/20 200 with 20 unique exit IPs, zero overlap
+    with earlier tests (Test 3).
+  - 160 fresh-IP deepseek requests (Test 1: 60, Test 6: 100; ~158 distinct
+    exit IPs, ≥1 s gap, ~4 s latency): **157×200, 2 proxy-502 (upstream never
+    reached), 1 overload 429, 0 quota 429**. Across all tests ~200 requests /
+    ~180 distinct exit IPs.
+- **Retry-After / reset:** headers ranged **3602–4494 s** (~60–75 min).
+  Polling the exhausted IP every 30 s from 05:52:41 to 06:24:18Z gave
+  **60/60 × 429**; last poll was 39.4 min after the first 429 (not yet
+  recovered; header implied ~06:45–06:58Z, beyond the 47-min budget).
+- **Fresh sticky sid = fresh exit IP = fresh 40-request bucket.** Bridge
+  ignores Retry-After and rotates immediately on per-IP 429 (proven above).
+  Capacity ≈ `40 × number of distinct exit IPs` per window.
+- **Oversized rejected requests do not burn quota** (429 on a 210 KB body under
+  the old 200 KB lane, then small request on the same exit → 200).
+- **Dec 21 burst #11 wall explained:** bridge-mediated burst at 0.3 s gap hit
+  `FreeUsageLimitError` on all 9 transports for **21m33.6s**
+  (`21:30:47.733Z` REQ 11 first 429 → `21:52:21.301Z` attempt 1/9 sticky 200).
+  46 requests: 10×200, 36×client 500, 334 upstream attempts
+  (10×200 + 320×429 + 4 timeouts). Same-day recovery, no midnight reset →
+  transient service-wide/account-level wall, **not** per-IP and **not** a
+  daily per-model quota. Rotation cannot bypass a wall; only waiting clears
+  it. Caveat: the wall was not absolute — a 4.5 MB realistic-English request
+  succeeded mid-window at 21:44:11 on attempt 2 (sticky 200) after attempt 1
+  `neterr`; mechanism unresolved.
+- Earlier notes claiming "~40 req/IP plus a per-model daily allowance" or
+  "quota per session id" were wrong/confounded by shape-gate 429s and are
+  superseded by the above.
+
+---
+
+## 14. Claude Code behavior under bridge errors
+
+Verified on Claude Code **2.1.354** with the bridge returning 500 +
+`x-should-retry: true` (forced all-transports-exhausted: dead proxy path +
+direct-exit 429):
+
+- Claude Code retried silently ~10 times with backoff
+  `~0s, 1s, 1s, 3s, 4s, 10s, 17s, 40s, 37s, 40s, 40s` (~193 s total, 11 client
+  requests), then printed:
+
+  `API Error: 500 upstream free-tier quota exhausted on every fresh proxy exit for deepseek-v4.1-flash-free; retry shortly. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (127.0.0.1:5052).`
+
+  and exited **code 1**.
+- **No `rate_limit_error` UI, no "switch model" prompt, no 429 message** in
+  any run (grep for switch/rate_limit/429 matched only "retry" inside the
+  bridge message). This is why the bridge maps 429 → 500 `api_error` +
+  `x-should-retry: true` and never emits `rate_limit_error`.
+- `x-should-retry: false` stops retries (not used by this bridge).
+- Under a 429 wall, a 300 s Claude Code E2E run timed out (exit 124); after the
+  wall cleared, the same tool-calling E2E succeeded in 45 s (exit 0, 3×
+  sticky-200).
+- Oversize behavior: 9 MB body → local 400
+  `prompt is too long: 2250212 tokens > 1048576 maximum`; 6.2 MB realistic
+  English → upstream 400 mapped to `prompt is too long: 1551451 tokens >
+  1048576 maximum`; 4.5 MB → 200 (input 1,000,138) after neterr rotation.
+- **Sequential tool-loop protocol (2026-12-22):** if a `claude -p` prompt tells
+  the model to print text after each Read, DeepSeek often returns a text-only
+  turn after file-1 and the session ends. Requiring "response 1..N must contain
+  ONLY the single Read tool call; no text until done" yields correct
+  one-Read-per-turn loops. In a 60-file run the model made 10 sequential Read
+  calls (10×200 attempt-1 sticky) then request #11 hit an all-9-transports
+  `FreeUsageLimitError` wall → bridge 500; Claude Code retried silently 10×
+  over 383 s, showed the generic `API Error: 500`, exited 1. No 429→rotation→200
+  (fresh sticky exit per attempt means normal session traffic does not build a
+  40-request per-exit bucket; rotation needs a pinned exhausted sid). Report:
+  `/tmp/claude-crossing-verdict.md`, details in
+  `references/opencode-bridge-test-429.md`.
+
+---
+
+## 15. Testing toolkit & methodology
+
+Scripts live in `/root/tests/` (copies of the core three in this skill's
+`scripts/` as `opencode_bridge_*.mjs`). All read `/opt/opencode-bridge/config.json`
+at runtime and never print the proxy password or auth token.
+
+| Script | Purpose |
+|---|---|
+| `ip_burn.mjs` | Direct-to-upstream tests with per-request exit IP via `api.ipify.org` through the same sticky sid. Modes: `fixed <proxySid> <maxCount> <gapMs> [model] [stopOn429=1]`, `fresh <maxCount> <gapMs> [model] [extraAfter429=3]`, `poll <proxySid> <intervalMs> <maxPolls> [model]`, `pollfresh <intervalMs> <maxPolls> [model]`, `one <proxySid\|fresh> [model]`. One JSON line per request `{ts,status,ms,model,retry_after,hdr,body(if non-200),prompt_tokens,n,ip,proxySid}`. **Bug/quirk:** in `fresh` mode, `after429` counts 429s, not requests after a 429, so `extraAfter429=3` keeps going to `maxCount` (harmless; gave extra 200 data). |
+| `probe429.mjs` | Header/body dump probe, modes `fresh \| direct \| rot`, optional UA/model args; prints status, rate-limit headers, body ≤400 chars; `PROBE_DEBUG=1` prints body sha + redacted proxy URL + header names. |
+| `quota_burn.mjs` | Single fixed sticky sid burn, stops at first 429, prints JSON per request. |
+| `ip_status.mjs` | Older helper; **uses the stale malformed session-id generator** — do not reuse without fixing. |
+| `bridge_client.py` | Minimal Python client for bridge `/v1/messages`. |
+| `hunt.mjs`, `gen.py`, `gen_english.py`, `run_tests.py`, `make_results.py` | 1M-token lane hunt / prompt generators / result table builders. |
+
+Invocation pattern: `BUN_BE_BUN=1 /root/.opencode/bin/opencode /root/tests/ip_burn.mjs ...`.
+
+Rules learned the hard way:
+- Always use the real CLI session-id format; never a naive random `ses_` id.
+- Log the exit IP per request (ipify through the same sid) — otherwise a proxy
+  502 or shape-gate 429 can be misread as quota.
+- Throttle: ≥1 s between direct upstream requests for quota tests (bridge
+  burst used 0.3 s once); keep bursts <100 requests; after a 429 storm wait
+  ~22 min before the next test.
+- Prefer direct-to-upstream tests (bypass bridge) for quota measurement; do not
+  modify bridge config/service during read-only investigations.
+- If a temporary test hook is added to `bridge.mjs` (e.g. `test_pin_first_sid`
+  / `stickyProxyWithSid` to pin attempt 1), remove it afterwards, delete
+  backups, restart the service, verify hook lines = 0, `systemctl is-active`,
+  `/health` OK, and a baseline request returning `attempt 1/9 ... 200,
+  attempts=1`.
+- Bridge log tail during tests confirms behavior; error paths were verified
+  end-to-end (429 wall, all-9 failure, forced 500, oversize, tool E2E).
+
+Raw evidence: `/opt/opencode-bridge/FINDINGS.md`;
+`references/opencode-bridge-test-429.md` (Dec 21 429/rotation report);
+`references/opencode-bridge-test-quota.md` (Dec 22 per-IP vs global report).
+`/tmp/1m-hunt-results.md` holds the full 1M avenue tables if still present.
+
+---
+
+## 16. Code map (`/opt/opencode-bridge/bridge.mjs`, 1,016 lines)
+
+| Lines | Section |
+|---|---|
+| 1–49 | Header comment (design notes; quota comment partly historical — see §13 for verified shared-per-IP semantics) |
+| 50–133 | Config load, constants, `OUTPUT_CAP`/`CONTEXT_LIMIT`/`BYTE_CAP`, `outputCapFor`, `byteCapFor`, `contextLimitFor`, `effectiveTokenLimit` |
+| 135–162 | `B62`, `sessionID()` (exact CLI algorithm) |
+| 164–175 | `freshStickyProxy()` |
+| 177–221 | `fnv1a`, `conversationKey`, `sessionFor` (256-entry session cache) |
+| 223–241 | `attemptLog`, `log`, `sse`, `sleep` |
+| 242–259 | `pickModel` (strict route + echo) |
+| 261–269 | `textOfContent` |
+| 271–281 | `ENV_BLOCK`, `withEnv` |
+| 283–408 | `PROP_RENAME`, `renameSchema`, `DUMMY_READ`, `DUMMY_BASH`, `buildTools`, `unrenameToolName`, `unrenameArgs` |
+| 410–504 | `toOpenAI` (Anthropic → OpenAI body) |
+| 507–522 | `upstreamHeaders` |
+| 524–563 | `isRetryable`, `parseRetryAfter` (unused), `parseContextError`, `isContextError` |
+| 565–588 | `attemptTimeoutFor`, `attemptFetch` (AbortController header timeout, proxy, keepalive:false) |
+| 590–664 | `callUpstream` (transport chain, retry/rotation/network-fail logic) |
+| 666–718 | `mapFinish`, `parseAndUnrenameArgs`, `anthropicError`, `promptTooLongError`, `upstreamErrorResponse` |
+| 721–1010 | `Bun.serve`: `/health` (729–741), auth (743–749), `count_tokens` (751–764), `/v1/models` (766–776), `/v1/messages` (778–1006: body byte gate, upstream call, error map, non-stream 817–879, stream 881–1005), 404 (1008) |
+| 1012–1016 | startup log line |
+
+Known quirks / non-features:
+- `default_cooldown_ms` and `parseRetryAfter` are unused (no model cooldown, no
+  Retry-After honoring).
+- `/health` is unauthenticated; `/health` omits `user_agent` — read it from
+  config or check `bridge.log` behavior; trust config value.
+- `count_tokens` is a byte heuristic (`len/5.3`), not a tokenizer.
+- Unknown requested models silently route to `model` (deepseek) but echo the
+  unknown name.
+- Non-stream client requests still stream upstream; tool calls are buffered
+  until the end in both modes.
+- Anthropic-specific features not translated: `thinking` blocks/signatures,
+  prompt-cache markers, tool_choice `none`/other types, native Anthropic
+  endpoint fields.
+
+---
+
+## 17. History / corrections (important when reading older notes)
+
+- **2026-12-20:** bridge built; Bun transport + session id + env block +
+  tool-shaping solved; `claude-oc` wrapper; initial proxy rotation.
+- **2026-12-21 morning:** claimed deepseek cap ~315,900 tokens on UA 2.6.5 and
+  a "per-model daily allowance" — later found the 315K cutoff was a
+  content-dependent gateway compaction check on the 2.6.5 lane, and the
+  "per-model" quota was a confound of shape-gate 429s; both superseded.
+- **2026-12-21 evening:** UA `opencode/latest/3.0.0/cli` unlocks the
+  cl100k-like lane; true deepseek max **1,048,576**; bridge updated
+  (`CONTEXT_LIMIT` deepseek=1048576, `BYTE_CAP`=8 MB, UA, scaled timeout,
+  extended `parseContextError`, `count_tokens` calibrated to 5.3 bytes/token).
+  Claude Code 1M E2E succeeded (1,026,078 input tokens, PONG).
+- **2026-12-21 21:30–21:52 UTC:** bridge burst hits 429 wall (21m33.6 s) —
+  first read as per-IP/global daily; controlled pin test proved per-IP
+  rotation on attempt 1→2; attempt-log code regex fixed permanently. Exact
+  verification of the wall's nature deferred.
+- **2026-12-22 05:39–06:26 UTC:** direct-to-upstream tests prove **per exit IP
+  exactly 40 requests/window, shared across free models**, retry-after
+  3602–4494 s, no global/daily cap (160 fresh-IP deepseek requests, 0 quota
+  429); Dec 21 wall classified as transient service-wide wall (same-day
+  recovery, rotation cannot bypass). Two 429 bodies distinguished (quota vs
+  overload). Full report `references/opencode-bridge-test-quota.md`.
+
+---
+
+## 18. Operational checklist
+
+Before using / changing the bridge:
+1. `systemctl is-active opencode-bridge`; `curl -s http://127.0.0.1:5052/health`
+   → `ok:true`, `proxy:true`, `auth:true`, `proxy_attempts:7`,
+   `user_agent` not exposed (verify config has `opencode/latest/3.0.0/cli`).
+2. Never print `config.json`; when editing keep mode 600 and never include it
+   in zips. Redact proxy password as `op-...REDACTED...`.
+3. After editing `bridge.mjs` (behavior change): `node --check`/syntax via Bun
+   if available, `systemctl restart opencode-bridge`, check journal + health,
+   send one small baseline request (expect log
+   `upstream-attempt 1/9 kind=sticky status=200` → `status=200 ... attempts=1`).
+4. If quota 429 appears on attempt 1, check session-id shape/tools/env before
+   concluding quota; if it appears on all 9 transports (`status=500
+   attempts=9`), wait ~20–25 min (wall) or rotate sids (per-IP) depending on
+   evidence.
+5. Keep a copy of anything discovered in
+   `references/lessons-from-projects.md` and update this manual.

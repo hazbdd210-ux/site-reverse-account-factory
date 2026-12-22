@@ -1,0 +1,28 @@
+{
+  "port": 5052,
+  "hostname": "0.0.0.0",
+  "upstream": "https://opencode.ai/inference/openai/v1",
+  "model": "deepseek-v4.1-flash-free",
+  "models": [
+    "flint-v1.1-free",
+    "iceman-free",
+    "nemotron-3.5-lightning-free",
+    "subq-savant-1.4-free",
+    "deepseek-v4.1-flash-free",
+    "big-pickle",
+    "mimo-v2.6-flash-free",
+    "hy4-flash-free",
+    "muse-ember-1.1-free",
+    "nemotron-3.5-super-vl-free"
+  ],
+  "proxy": "http://res-any-sid-<ID>:<password>@proxy.op.wtf:58996",
+  "auth_token": "<bridge-auth-token>",
+  "project_id": "<opencode-project-id>",
+  "cwd": "/root",
+  "retries": 10,
+  "proxy_attempts": 7,
+  "default_cooldown_ms": 900000,
+  "attempt_timeout_ms": 8000,
+  "network_fail_limit": 3,
+  "user_agent": "opencode/latest/3.0.0/cli"
+}

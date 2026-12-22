@@ -16,6 +16,7 @@ REST/MCP/CLI bridges next to legacy/on-prem software without an API.
 - [`references/bridge-anything/`](references/bridge-anything/) — vendored “Bridge Anything” skill (MIT, Artesiana): 7-step evidence-first workflow + blueprint for building REST/MCP/CLI bridges next to legacy/on-prem software without an API (REA tools, `BRIDGE.md`/`UNKNOWNS.md`/`DATA-PROTECTION.md`, read-only DB, guarded writes, OpenCoupler publishing); integration summary in [`references/bridge-anything-integration.md`](references/bridge-anything-integration.md)
 - [`references/`](references/) — other site-reverse references (captcha, temp mail, proxies, hosting)
 - [`scripts/`](scripts/) — helper scripts (including `opencode_bridge_*.mjs` test tools)
+- [`bridge/`](bridge/) — **complete sanitized bridge bundle** (opencode-bridge source + ops + docs + scripts + security note, Bridge Anything skill + README, and [`bridge/bridge-complete.zip`](bridge/bridge-complete.zip)) — no `config.json`
 - [`assets/opencode-bridge/`](assets/opencode-bridge/) — bundled bridge source + ops files (`bridge.mjs`, `run.sh`, `config.example.json`, systemd unit, Claude Code env template, `README.md`, `FINDINGS.md`) — sanitized, no `config.json`
 - [`assets/`](assets/) — signup/CAPTCHA templates
 

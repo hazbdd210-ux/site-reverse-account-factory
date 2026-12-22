@@ -1,0 +1,9 @@
+SECURITY NOTE
+=============
+This archive contains the complete SANITIZED opencode-bridge bundle:
+source, service files, config template (placeholders), docs and test scripts.
+
+config.json is intentionally NOT included because it holds the real bridge
+auth_token and residential-proxy password on the VPS. Copy it separately from
+/opt/opencode-bridge/config.json (mode 600) on the server, or create it from
+config.example.json. Never commit or share config.json.
