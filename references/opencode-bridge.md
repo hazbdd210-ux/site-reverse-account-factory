@@ -40,7 +40,7 @@ Companion files:
 | Log | `/opt/opencode-bridge/bridge.log` (append-only; no secrets, headers or bodies) |
 | Config | `/opt/opencode-bridge/config.json` (chmod 600, 836 bytes; **never commit/zip/print**) |
 | Config template | `/opt/opencode-bridge/config.example.json` (placeholders) |
-| Source | `/opt/opencode-bridge/bridge.mjs` (1,288 lines, 52,568 bytes; protocol audit patch 2026-12-22) |
+| Source | `/opt/opencode-bridge/bridge.mjs` (1,287 lines, 52,568 bytes; protocol audit patch 2026-12-22) |
 | Snapshot | `/opt/opencode-bridge/bridge-files.zip` (~17.5 KB, sanitized, config.json excluded; packaged Dec 21 20:11, **predates** the 22:01 attempt-log regex fix and later FINDINGS edits — repackage before restoring from it) |
 | Bundled copies | `assets/opencode-bridge/` in this skill holds current sanitized copies of `bridge.mjs`, `run.sh`, `config.example.json`, `opencode-bridge.service`, `claude-env.example.sh`, `README.md`, `FINDINGS.md` (no `config.json`; see its `PROVENANCE.md`) |
 | Findings | `/opt/opencode-bridge/FINDINGS.md` (21 sections, updated 2026-12-22) |
@@ -144,7 +144,7 @@ stream_idle_timeout_ms 1000–600000).
 
 ## 4. HTTP API surface
 
-Handled in `Bun.serve.fetch` (`bridge.mjs` 890–1281 in the final 1,288-line bridge).
+Handled in `Bun.serve.fetch` (`bridge.mjs` 890–1281 in the final 1,287-line bridge).
 
 | Route | Auth | Behavior |
 |---|---|---|
@@ -852,7 +852,7 @@ Raw evidence: `/opt/opencode-bridge/FINDINGS.md`;
 
 ---
 
-## 16. Code map (`/opt/opencode-bridge/bridge.mjs`, patched 1,241 lines)
+## 16. Code map (`/opt/opencode-bridge/bridge.mjs`, patched 1,287 lines)
 
 Line ranges as of the 2026-12-22 protocol patch (`bridge.mjs` in
 `assets/opencode-bridge/`, exact copy of live after swap; `PROVENANCE.md`
@@ -861,22 +861,22 @@ records sha256/line count).
 | Lines | Section |
 |---|---|
 | 1–52 | Header comment (design notes; quota comments are historical/stale — §13 has the verified per-SID-10 + per-IP-40 semantics) |
-| 54–140 | Config load (`cfgInt` clamp 79–86, `STREAM_IDLE_TIMEOUT_MS` 88), constants, `OUTPUT_CAP`/`CONTEXT_LIMIT`/`BYTE_CAP`, `outputCapFor`, `byteCapFor`, `contextLimitFor`, `effectiveTokenLimit` |
-| 142–176 | `B62`, `sessionID()` (exact CLI algorithm) |
-| 178–194 | `freshStickyProxy()`, `SESSION_KEEP`/`sessions` cache |
-| 196–245 | `fnv1a`, `conversationKey`, `sessionFor`, `rotateSessionFor` (256-entry session cache) |
-| 248–315 | `attemptLog`, `sidRotateLog`, `log` (chmod 0600 at startup), `sse`, `sleep`, `pickModel`, `textOfContent`, `imageUrlFor`, `blocksToOpenAIContent`, `toolResultText` |
-| 317–368 | `ENV_BLOCK`, `withEnv`, system env handling |
-| 370–514 | `PROP_RENAME`, `topLevelPropRename`, `renameSchema` (top-level only, collision-safe), `DUMMY_READ`, `DUMMY_BASH`, `buildTools` (deterministic >64-char name hashing), `unrenameToolName`, `unrenameArgs` |
-| 517–618 | `toOpenAI` (Anthropic → OpenAI body; tool_results first, images preserved/placeholder, history tool name+arg renaming, tool_choice `none`, max_completion_tokens clamp, thinking/output_config dropped) |
-| 620–635 | `upstreamHeaders` |
-| 637–678 | `isRetryable` (403 excluded), `parseRetryAfter` (unused), `parseContextError`, `isContextError` (narrowed) |
-| 683–703 | `attemptTimeoutFor` (Buffer.byteLength), `attemptFetch` (AbortController header timeout, proxy, keepalive:false) |
-| 706–787 | `callUpstream` (transport chain, retry/SID-rotation/network-fail logic; generic 403 fails fast, abuse 403 retried, quota 429 rotates SID) |
-| 789–821 | `readChunk` (idle body deadline), `mapFinish` (`content_filter`/`refusal` → `refusal`), `parseAndUnrenameArgs` (warns malformed args) |
-| 822–875 | `anthropicError`, `promptTooLongError`, `upstreamErrorResponse` (401 auth, 403 generic permission_error, 403 abuse 500 retryable, 400 invalid_request_error, 429 quota/overload split, 5xx/status-0 retryable) |
-| 877–1238 | `Bun.serve`: `/health` (885–903, includes `user_agent`, `stream_idle_timeout_ms`, `sessions_cached`, caps/limits), auth (905–910), `count_tokens` (912–929, POST only, JSON validation), `/v1/models` (931–946, Anthropic pagination fields), `/v1/messages` (948–1231: validation, body byte gate, upstream call, error map, non-stream parser with trailing-buffer flush 1010–1065, stream branch 1083–1230 with `message_start` input estimate, reasoning ping, EOF-without-finish SSE error), 404 (1233) |
-| 1240–1241 | startup log line |
+| 54–140 | Config load (`cfgInt` clamp 79–86, `STREAM_IDLE_TIMEOUT_MS` 88, log chmod 89), constants, `OUTPUT_CAP`/`CONTEXT_LIMIT`/`BYTE_CAP`, `outputCapFor`, `byteCapFor`, `contextLimitFor`, `effectiveTokenLimit` |
+| 142–185 | `B62`, `sessionID()` (exact CLI algorithm), `base62`, `freshStickyProxy()` |
+| 187–245 | `SESSION_KEEP`/`sessions`, `fnv1a`, `conversationKey`, `sessionFor`, `rotateSessionFor` (256-entry session cache) |
+| 248–307 | `attemptLog`, `sidRotateLog`, `log`, `sse`, `sleep`, `safeEqual` (constant-time auth), `pickModel`, `textOfContent` |
+| 309–368 | `imageUrlFor`, `blocksToOpenAIContent` (order-preserving, image URL/base64, document placeholder), `toolResultText` (image/document placeholder, `[tool error]`) |
+| 368–384 | `ENV_BLOCK`, `withEnv`, system env handling |
+| 386–526 | `PROP_RENAME`, `topLevelPropRename`, `renameSchema` (top-level only, collision-safe), `DUMMY_READ`, `DUMMY_BASH`, `buildTools` (deterministic >64-char name hashing), `unrenameToolName`, `unrenameArgs` |
+| 528–630 | `toOpenAI` (Anthropic → OpenAI body; tool_results first, images preserved/placeholder, history tool name+arg renaming, tool_choice none/auto/any/tool, empty stop omitted, max_completion_tokens clamp, thinking/output_config dropped) |
+| 631–646 | `upstreamHeaders` |
+| 648–693 | `isRetryable` (403 excluded), `parseRetryAfter` (unused), `parseContextError`, `isContextError` (narrowed) |
+| 694–716 | `attemptTimeoutFor` (Buffer.byteLength), `attemptFetch` (AbortController header timeout, proxy, keepalive:false) |
+| 717–799 | `callUpstream` (transport chain, retry/SID-rotation/network-fail logic; generic 403 fails fast, abuse 403 retried, quota 429 rotates SID) |
+| 800–834 | `readChunk` (idle body deadline), `mapFinish` (`length` → `max_tokens`, `content_filter`/`refusal` → `refusal`, then `hasTool`), `parseAndUnrenameArgs` (returns `null` and warns on malformed/non-object args) |
+| 835–889 | `anthropicError`, `promptTooLongError`, `upstreamErrorResponse` (401 auth, 403 generic permission_error, 403 abuse 500 retryable, 400 invalid_request_error, 429 quota/overload split, 5xx/status-0 retryable) |
+| 890–1281 | `Bun.serve`: `/health` (898), auth via `safeEqual` (920), `count_tokens` (925–948, POST only, model + non-empty messages), `/v1/models` (950–963, Anthropic pagination fields), `/v1/messages` (965–1277: validation 967–1009, `wantStream` 1012, body byte gate, upstream call, error map, non-stream parser with trailing-buffer flush and dummy/malformed tool filtering 1099–1114, stream branch with `message_start` input estimate, reasoning ping, EOF-without-finish SSE error, dummy/malformed tool filtering 1238–1255), 404 (1279) |
+| 1283–1287 | startup log line |
 
 Known quirks / non-features:
 - **Session-ID rotation (fixed 2026-12-22):** `sessionFor(conversationKey(req,
@@ -906,9 +906,15 @@ Known quirks / non-features:
 - Anthropic-specific features not translated: `thinking`/`output_config`/
   `context_management` request fields (dropped; reasoning_content is not
   surfaced as thinking), thinking blocks/signatures in history, prompt-cache
-  markers, tool_choice `auto`/`any`/`tool` (only `none` specially handled),
+  markers, `stop_sequence` mapping (responses always `stop_sequence:null`),
   native Anthropic endpoint fields, tool_result images (replaced with explicit
   placeholder; sibling non-tool blocks keep images when model config allows).
+- Request `stream` defaults to non-streaming JSON per Anthropic spec; SSE only
+  when `stream:true`. `stream` must be a boolean (400 otherwise).
+- Auth comparison is constant-time (`safeEqual`); the log file is created and
+  chmod 0600 at startup; `document` blocks get an explicit placeholder; dummy
+  `read`/`bash` calls the client never offered and malformed-argument tool
+  calls are skipped rather than surfaced as `input:{}`.
 - Upstream 400 with generic `tool name too long` is no longer misclassified as
   context-length; `mapFinish` maps `content_filter`/`refusal` to `refusal`.
 
