@@ -301,7 +301,9 @@ Earlier notes in this file are partly wrong; these supersede them:
     Retry-After varies 3600–4500s and the bridge ignores it, rotating immediately. 429 walls can
     also be service-wide/transient (~20m43s observed: every fresh sticky + rotating + direct
     returned 429) — rotation can't bypass a wall; bridge returns 500 `api_error` +
-    `x-should-retry: true`, never 429/rate_limit_error.
+    `x-should-retry: true`, never 429/rate_limit_error. [The "service-wide ~20m43s"
+    reading was superseded on 2026-12-22: the #11 wall is the per-SID 10-request
+    quota probed on an already-locked SID; see correction below.]
   - Bridge has 9 transports/request: 7 fresh sticky + 1 rotating (no sid) + 1 direct (VPS IP);
     `network_fail_limit=3`. Rotation on 429 proven by pinning attempt 1 to an exhausted sid
     (attempt 1/9 429 `FreeUsageLimitError` → attempt 2/9 fresh sticky 200 → client 200,
@@ -322,13 +324,19 @@ Earlier notes in this file are partly wrong; these supersede them:
   per-model or per-account cap at ~10/~40: 160 fresh-IP deepseek requests (60 + 100) over ~158
   distinct exits → 157×200, 2 proxy 502, 1 overload 429 (body `server_error` "inference service
   is overloaded", NOT quota), 0 quota 429; 4 models × 5 fresh IPs all 200; one pinned fresh IP
-  served 4 models 200. The Dec 21 burst #11 wall was a transient service-wide wall (all 9
-  transports 429 for 21m33.6s, same-day recovery, not daily); per-IP Retry-After is 3602–4494 s
-  and the IP stayed 429 through 60/60 polls over 39 min. Capacity ≈ 40 × number of distinct exit
-  IPs per window; rotation cannot bypass a service-wide wall. Two 429 body types: quota
-  `FreeUsageLimitError` vs overload `server_error`. Always log the exit IP per request
-  (ipify through the same sticky sid) and use the real CLI session-id format, else shape-gate
-  429s masquerade as quota.
+  served 4 models 200. The Dec 21 burst #11 wall was originally called a transient service-wide
+  wall (all 9 transports 429 for 21m33.6s) — **corrected by the 2026-12-22 full investigation**:
+  it was the per-session-ID quota of 10 upstream requests (the #11 wall) plus the bridge pinning
+  one upstream SID per conversation while rotating only fresh exit IPs; each 429 also locks the
+  SID and the exit IP. Per-IP Retry-After is 3602–4494 s, random/advisory (not recovery: locks
+  persisted >93m36s quiet for an IP, >2h13m for a SID, 3h21m observed for the direct IP). Two 429
+  body types: `FreeUsageLimitError` (locks SID+IP) vs `server_error` overload (transient, no lock,
+  ra ~7–11, still counts toward the SID's 10). A fresh SID + fresh IP is always 200; the Dec 21
+  burst had no same-IP/SID baseline of 10 fresh-SID requests. Capacity: per-IP 40 per window
+  shared across free models, per-SID 10 upstream requests total. See
+  `references/opencode-bridge-full-investigation-2026-12-22.md`. Always log the exit IP per
+  request (ipify through the same sticky sid) and use the real CLI session-id format, else
+  shape-gate 429s masquerade as quota.
 - **Full bridge manual now lives in `references/opencode-bridge.md`** (topology,
   config, API, model limits, translation, session ids, 9-transport chain, error
   mapping, gateway UA lanes/shape gates, quota semantics, Claude Code behavior,

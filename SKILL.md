@@ -156,10 +156,11 @@ Verified facts (full manual + evidence: `references/opencode-bridge.md`,
 - **Testing:** scripts `/root/tests/ip_burn.mjs`, `probe429.mjs`,
   `quota_burn.mjs`, `full_inv.mjs` (copies in `scripts/opencode_bridge_*.mjs`);
   throttle ≥1 s for quota tests, log exit IP per request via ipify on the same
-  sticky sid (sticky mapping drifts ~20–50 min and can collide with a
-  previously poisoned IP); fix one variable per test; a fresh SID + fresh IP
-  is the clean control; do not poll a locked IP/SID; restore any temporary
-  test hook and verify baseline.
+  sticky sid (sticky mapping is long-lived but not permanent: measured stable
+  at 22m17s–93m36s after sid creation, changed by 2h03m36s–2h25m24s; a fresh
+  `-sid-` can collide with a previously poisoned IP); fix one variable per
+  test; a fresh SID + fresh IP is the clean control; do not poll a locked
+  IP/SID; restore any temporary test hook and verify baseline.
 
 ## Bridge Anything (bridges to legacy/on-prem software without an API)
 

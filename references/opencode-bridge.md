@@ -581,9 +581,13 @@ Two **independent** count-based limits plus a lock rule:
   3617–4492 with no decay. Untouched wall IP `94.73.38.223` still 429 after
   69m03s quiet; wall IP `86.103.56.105` still 429 after 93m36s quiet (both
   headers had predicted ~08:45–08:46 recovery). Direct VPS IP `46.62.152.43`
-  still 429 after >95 min quiet. Exact T1 (first 200 after wall) not observed
-  in the test window → lock persists >93.6 min quiet; do **not** schedule
-  retries from Retry-After, and do **not** poll (polling may refresh the lock).
+  still 429 at 10:15:00 after 1h39m50s quiet (observed locked 06:53:55–10:15:00
+  = 3h21m04s). S0's locked SID still 429 at 09:50:01 (2h13m45s after first
+  wall). Exact T1 (first 200 after wall) not observed in the test window →
+  lock persists >93.6 min quiet for an IP and >2h13m45s for a SID; do **not**
+  schedule retries from Retry-After, and do **not** poll (polling may refresh
+  the lock; fixed-sid probes must verify exit IP because mappings drift by
+  ~2h–2.5h).
 - **Oversized rejected requests do not burn quota** (429 on a 210 KB body under
   the old 200 KB lane, then small request on the same exit → 200).
 - **Dec 21 burst #11 wall explained:** bridge-mediated burst at 0.3 s gap hit
@@ -608,10 +612,17 @@ Two **independent** count-based limits plus a lock rule:
   track per-SID count and per-IP count separately, and treat
   `FreeUsageLimitError` as a lock on the SID and the exit IP (never retry the
   same SID on fresh IPs; do not trust Retry-After; avoid polling a locked IP).
-- **Fresh sticky proxy caveat:** op.wtf sticky-sid→exit-IP mapping drifts over
-  ~20–50 min; a random fresh `-sid-` can collide with a previously poisoned
-  IP (rep3 pre7 landed on old locked `109.95.141.193`; Phase 5 same-ASN try
-  drifted to Rogers). Always verify exit IP via ipify on the same sid.
+- **Fresh sticky proxy caveat:** op.wtf sticky-sid→exit-IP mapping is
+  long-lived but not permanent: measured stable at 22m17s, 50m44s, 69m03s and
+  93m36s after sid creation, then changed by the next probe at
+  2h03m36s–2h25m24s (wall4 `158.47.228.83`→`99.227.75.34`; Bell
+  `206.172.248.9`→`95.233.252.12`; burn `31.220.145.39`→`2.4.35.236`). A
+  random fresh `-sid-` can collide with a previously poisoned IP (rep3 pre7
+  `a5a91ce021c7baea` landed on old locked `109.95.141.193`, reproB wall3) or
+  return an IP of a different ASN than intended (Phase 5 same-ASN try
+  `44fa8f4e3e181c69` resolved to Rogers `99.255.129.230`). Always verify the
+  exit IP via ipify on the same sid at query time; fixed-sid recovery probes
+  after ~1.5–2h are invalid without that check.
 - Earlier notes claiming "not per session id", "Dec 21 was a service-wide
   wall", or that Retry-After ~3600–4500 predicts recovery are superseded by
   the above; the per-IP 40 finding remains correct.
@@ -698,8 +709,10 @@ Rules learned the hard way:
 - Log the exit IP per request (ipify through the same sid) — otherwise a proxy
   502 or shape-gate 429 can be misread as quota.
 - Throttle: ≥1 s between direct upstream requests for quota tests (bridge
-  burst used 0.3 s once); keep bursts <100 requests; after a 429 storm wait
-  ~22 min before the next test.
+  burst used 0.3 s once); keep bursts <100 requests; after a 429 storm do not
+  reuse the SID or the IP — `FreeUsageLimitError` locks both for >93 min to
+  >3h; use a fresh SID + fresh IP rather than waiting ~22 min (that old wait
+  figure was not real recovery).
 - Prefer direct-to-upstream tests (bypass bridge) for quota measurement; do not
   modify bridge config/service during read-only investigations.
 - If a temporary test hook is added to `bridge.mjs` (e.g. `test_pin_first_sid`
