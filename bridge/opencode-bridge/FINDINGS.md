@@ -4,6 +4,16 @@ All numbers measured through the rotating residential proxy (fresh sticky exit I
 unless noted). Raw log: `/tmp/1m-hunt.log`; bodies: `/tmp/1m-hunt/`; summary:
 `/tmp/1m-hunt-results.md`.
 
+> **Superseded note (2026-12-22, full investigation):** the per-IP 40-request quota and
+> 1M-token/UA findings below remain valid, but statements in this file that the #11 wall
+> was only a transient service-wide/account-level wall or that quota was "not keyed by
+> session id" are superseded. Controlled replicates showed a **per-upstream-SID
+> 10-request quota** (11th upstream request → 429 `FreeUsageLimitError`; timeouts and
+> overload 429s count) and `FreeUsageLimitError` locks both the SID and exit IP.
+> `retry-after` 3600–4500 s is advisory/randomized. The bridge now rotates the SID on
+> quota 429 (`rotateSessionFor`). See "SID pinning fix" at the end of this file and
+> `references/opencode-bridge-full-investigation-2026-12-22.md`.
+
 ## TL;DR — 1M tokens is reachable
 
 - `deepseek-v4.1-flash-free` true context window is **1,048,576 tokens** (confirmed by three
@@ -46,21 +56,26 @@ unless noted). Raw log: `/tmp/1m-hunt.log`; bodies: `/tmp/1m-hunt/`; summary:
   overload → `{"error":{"type":"server_error","message":"The inference service is overloaded.
   Please try again later."}}` (seen once, Test 6 #86; next fresh-IP request 200). Only the former
   is quota; the bridge maps any 429 to 500 + x-should-retry:true.
-- **Dec 21 burst #11 wall explained:** bridge-mediated burst at 0.3 s gap hit FreeUsageLimitError
-  on all 9 transports (7 fresh sticky + rotating + direct) for 21m33.6s (21:30:47.733–21:52:21.301),
-  recovering same day without midnight reset → transient service-wide/account-level wall, not
-  per-IP and not a daily per-model quota. Rotation cannot bypass a wall; only waiting does.
-- Not keyed by session id or project id (40 random 40-hex project ids on one exit still hit 40).
+- **Dec 21 burst #11 wall (partially superseded 2026-12-22):** bridge-mediated burst at 0.3 s
+  gap hit FreeUsageLimitError on all 9 transports (7 fresh sticky + rotating + direct) for
+  21m33.6s (21:30:47.733–21:52:21.301), recovering same day without midnight reset. The
+  first read was a transient service-wide/account-level wall; later controlled replicates
+  showed the pinned conversation SID had hit the **per-SID 10-request wall** and a quota
+  429 locks both SID and exit IP, so rotating IPs alone could not bypass it. Fixed by SID
+  rotation on matching 429 (see end section).
+- The per-IP 40-request wall is not keyed by session id or project id (40 random 40-hex project ids on one exit still hit 40). (A separate per-SID 10-request wall exists; see superseded note above and end section.)
 - Fresh sticky sid (`res-any-sid-<random>`) = fresh exit IP = fresh 40.
 - Oversized rejected requests do NOT burn quota (429 on a 210KB body, then small request on the
   same exit → 200).
 - Re-measured 2026-12-21 (bridge-shaped traffic, valid CLI session id, exit 86.195.63.207 partially
   used): 17 consecutive requests 200 (22:08:38–22:09:49), 18th → 429 with `retry-after: 4166`.
   Bridge ignores Retry-After and rotates immediately.
-- **429 waves can be service-wide/transient**: a burst hit a wall 21:30:47–21:52:21 (21m33.6s)
-  where all 7 fresh sticky exits + rotating + direct returned 429 regardless of IP; cleared at
-  21:52:21.301 (attempt 1/9 sticky 200). Rotation cannot bypass a wall; bridge correctly returns
-  500 `api_error` + `x-should-retry: true` (never 429/rate_limit_error).
+- **429 waves (updated 2026-12-22):** the 21:30:47–21:52:21 burst looked service-wide because
+  all transports reused one pinned SID; controlled tests later distinguished the per-SID
+  10-request wall (quota 429 locks SID + exit IP) from transient overload 429
+  (`server_error`, does not lock). Fresh SID + fresh IP or waiting is required; IP rotation
+  alone cannot bypass a SID lock. Bridge returns 500 `api_error` + `x-should-retry: true`
+  (never 429/`rate_limit_error`) and rotates SID on `FreeUsageLimitError`.
 - **Rotation on per-IP quota proven**: pinning attempt 1 to an exhausted sid (exit
   86.195.63.207) → bridge log attempt 1/9 429 `FreeUsageLimitError` (22:09:55.472) → attempt 2/9
   fresh sticky 200 (22:09:59.526) → client HTTP 200, `attempts=2`. Test hook removed afterwards.
@@ -240,3 +255,55 @@ See `/tmp/1m-hunt-results.md` for the full per-attempt tables. Headlines:
     "API Error 500", 17/17 client responses HTTP 200 each run. Bridge logged 1 `sid-rotate` +
     attempt 2/9 sticky 200 per run; no 500. Logs `/tmp/cc-sidfix*-out.log`,
     `/tmp/cc-sidfix*-bridge.log`.
+
+
+## 2026-12-22 protocol audit — patched behavior
+
+Audit evidence: `/tmp/audit/audit-evidence.md`, before/after JSON
+`/tmp/audit/before-after-old.json` vs `-new.json` and final round-2 matrix
+`/tmp/audit/ba-old-run.json` vs `ba-new-run.json`; full report in skill
+`references/opencode-bridge-protocol-audit-2026-12-22.md`.
+
+Confirmed original defects and fixes now in `bridge.mjs`:
+- Tool-result images were dropped (and sibling user blocks reordered); user URL-source
+  images and `document` blocks were dropped. Now tool_result images/documents become
+  explicit omission placeholders, `is_error` is surfaced, sibling blocks keep order,
+  URL images are forwarded, and user `document` blocks get a placeholder.
+- Truncated SSE (no trailing newline) and premature EOF without `finish_reason` were
+  reported as complete 200 end_turn. Parser now flushes trailing buffer/decoder and errors
+  on missing finish_reason (stream SSE error; non-stream 502 retryable).
+- Generic 403 was retried on all transports and mapped to retryable 500; 401 mapped to
+  `api_error`. Now generic 403 → 403 `permission_error` no retry, abuse 403 → 500 retryable,
+  401 → 401 `authentication_error`.
+- `isContextError` matched any "too long"/"too large" 400 (e.g. tool-name-too-long) and
+  `parseContextError` parsed trace ids as limits. Narrowed regex and token patterns.
+- `content_filter` finished as `end_turn`; now `refusal`.
+- `mapFinish` checked `hasTool` before `length`/`content_filter`, so truncated tool calls
+  were reported as `tool_use` with `{}` args; precedence is now `length` →
+  `content_filter`/`refusal` → `hasTool`, and tool blocks are suppressed on those reasons.
+- Malformed/non-object tool arguments were emitted as `input:{}`; now logged (tool name
+  only) and the block is skipped. Dummy `read`/`bash` calls not offered by the client are
+  filtered out instead of leaking as tool_use.
+- `stream` omitted defaulted to SSE (and `"false"` string also SSE); now non-streaming JSON
+  by default, SSE only for `stream:true`, non-boolean `stream` → 400.
+- Request validation now requires `model`, non-empty `messages` of objects with valid
+  roles, optional `tools` objects, `system` string/array, positive finite `max_tokens`;
+  `count_tokens` requires `model` + non-empty `messages`, POST-only, 400 on bad JSON.
+- `message_start` usage 0/0; now input estimate and output_tokens 1, exact usage in
+  `message_delta`.
+- Body stall after headers was unbounded for outbound fetch; now `stream_idle_timeout_ms`
+  idle deadline (default 120000, min 1000).
+- `/v1/models` missing list fields; `/health` missing debug fields; log file created/chmod
+  0600 at startup; auth compare constant-time `safeEqual`; numeric config clamped by `cfgInt`.
+
+Remaining known gaps (intentionally not patched): Anthropic `thinking` blocks/signatures
+and `reasoning_content` are not translated (only a throttled ping is emitted);
+`message_start` input_tokens is a calibrated estimate, not upstream usage;
+`stop_sequence` is never mapped; `/v1/models` lacks Anthropic capability fields; prompt
+caching markers and most other Anthropic-only fields ignored; `parseRetryAfter`/
+`default_cooldown_ms` still unused; `/health` remains unauthenticated and live config binds
+0.0.0.0 (keep firewalled); per-conversation SID map rotation can race under truly
+concurrent requests; dummy `read`/`bash` tools and `<env>` block remain gateway shape-gate
+requirements; overload-429 retries consume per-SID quota; streaming tool calls are
+buffered (no incremental `input_json_delta`); `bridge.log` still records full SIDs;
+Claude Code model discovery filters out non-claude IDs (set `ANTHROPIC_MODEL`).

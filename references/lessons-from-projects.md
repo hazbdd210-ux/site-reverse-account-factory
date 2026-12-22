@@ -366,3 +366,32 @@ Earlier notes in this file are partly wrong; these supersede them:
 - Fixed sanitized bridge is bundled in `bridge/opencode-bridge/bridge.mjs`,
   `assets/opencode-bridge/bridge.mjs`, and `bridge/bridge-complete.zip`; full report in
   `references/opencode-bridge.md` §13/§16 and `FINDINGS.md`.
+
+### OpenCode bridge protocol audit (2026-12-22, patched to 1,287 lines)
+- **Anthropic Messages API defaults matter:** omitted `stream` means non-streaming JSON
+  (SSE only for `stream:true`); `"false"` string must be rejected 400. Validate `model`,
+  non-empty `messages` objects/roles, `tools`, `system`, `stream`, positive finite
+  `max_tokens`; `count_tokens` requires `model` + non-empty `messages`.
+- **Finish-reason precedence:** `length` → `max_tokens`, `content_filter`/`refusal` →
+  `refusal`, only then `tool_use`. Suppress tool blocks on truncated/filtered turns and
+  drop malformed/non-object tool arguments (log tool name only) instead of emitting
+  `input:{}`; filter dummy `read`/`bash` calls the client never offered.
+- **Errors:** generic 403 (auth) fails fast as 403 `permission_error`; only abuse/free-tier
+  403 retries; 401 → `authentication_error`; non-context 400 → `invalid_request_error`.
+  Quota 429 rotates SID; overload 429 does not. Keep 429→500 retryable (never
+  `rate_limit_error`, which makes Claude Code prompt a model switch).
+- **Streams:** flush trailing decoder buffer without newline; EOF without `finish_reason`
+  is 502 retryable / SSE `event: error`, never a 200 `end_turn`. Bound post-header body
+  reads with `stream_idle_timeout_ms`.
+- **Translation:** preserve tool_result image/document order with explicit placeholders
+  (deepseek is text-only); forward URL images; top-level-only collision-safe schema
+  rename; hash >64-char MCP tool names to `t_<32hex>`; rename history args; pass
+  `tool_choice` none/auto/any/tool. `message_start` input_tokens is only an estimate.
+- **Claude Code v2.1.354:** sends `model:"claude-opus-5-6"` by default, `thinking`,
+  `output_config.effort:"medium"`, `context_management`; gateway discovery keeps only
+  claude/anthropic-shaped IDs (set `ANTHROPIC_MODEL`). It does not call `/health`.
+  `content_filter` must map to `refusal` so CC reports the content-filter error.
+- **Ops:** back up live bridge, test on spare-port copy with mock upstream and isolated
+  `CLAUDE_CONFIG_DIR`, then swap + `systemctl restart`; scan bundles for config.json/auth
+  token/proxy password before shipping. Full audit:
+  `references/opencode-bridge-protocol-audit-2026-12-22.md`.

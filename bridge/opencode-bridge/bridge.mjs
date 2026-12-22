@@ -47,7 +47,8 @@
 //
 // Config: config.json next to this file.
 
-import { readFileSync, appendFileSync } from "node:fs";
+import { readFileSync, appendFileSync, chmodSync } from "node:fs";
+import { createHash, timingSafeEqual } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -75,10 +76,17 @@ const LOG_FILE = join(HERE, "bridge.log");
 //  - UA 1.0.0 / 0.0.1 -> 426 UpgradeRequired
 // 3.0.0 is therefore the production UA for deepseek 1M-token sessions.
 const UA_VERSION = CFG.user_agent || "opencode/latest/3.0.0/cli";
-const MAX_ATTEMPTS = Math.max(1, Number(CFG.retries || 10));
-const PROXY_ATTEMPTS = PROXY ? Math.max(1, Number(CFG.proxy_attempts || 7)) : 0;
-const ATTEMPT_TIMEOUT_MS = Math.max(1000, Number(CFG.attempt_timeout_ms || 8000));
-const NETWORK_FAIL_LIMIT = Math.max(1, Number(CFG.network_fail_limit || 3));
+const cfgInt = (v, def, min, max) => {
+  const n = v === undefined || v === null || v === "" ? NaN : Number(v);
+  return Number.isFinite(n) ? Math.min(max, Math.max(min, Math.floor(n))) : def;
+};
+const MAX_ATTEMPTS = cfgInt(CFG.retries, 10, 1, 1000);
+const PROXY_ATTEMPTS = PROXY ? cfgInt(CFG.proxy_attempts, 7, 1, 100) : 0;
+const ATTEMPT_TIMEOUT_MS = cfgInt(CFG.attempt_timeout_ms, 8000, 1000, 600000);
+const NETWORK_FAIL_LIMIT = cfgInt(CFG.network_fail_limit, 3, 1, 100);
+// Idle deadline between upstream body chunks (headers already arrived).
+const BODY_IDLE_TIMEOUT_MS = cfgInt(CFG.stream_idle_timeout_ms, 120000, 1000, 600000);
+try { appendFileSync(LOG_FILE, "", { mode: 0o600 }); chmodSync(LOG_FILE, 0o600); } catch {}
 
 // Per-model output token caps (max completion tokens per request).
 const OUTPUT_CAP = {
@@ -262,6 +270,13 @@ function log(status, ms, note = "") {
 const sse = (event, data) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+function safeEqual(a, b) {
+  const x = Buffer.from(String(a ?? ""));
+  const y = Buffer.from(String(b ?? ""));
+  if (x.length !== y.length) return false;
+  try { return timingSafeEqual(x, y); } catch { return false; }
+}
+
 // Route to a real model id, but remember the exact string the client asked for
 // so responses echo it back (strict-model contract: no model switch visible to
 // the client). Aliases like "deepseek-v4.1-flash:free" or
@@ -291,6 +306,62 @@ function textOfContent(content) {
   return out;
 }
 
+function imageUrlFor(block) {
+  const src = block && block.source;
+  if (!src || typeof src !== "object") return null;
+  if (src.type === "url" && typeof src.url === "string" && src.url) return src.url;
+  if (src.data) return `data:${src.media_type || "image/png"};base64,${src.data}`;
+  return null;
+}
+
+// Convert Anthropic text/image blocks to OpenAI message content. Returns a
+// string when no image is present (preserves the old text-only shape) and an
+// OpenAI content-part array when images are present, preserving block order.
+function blocksToOpenAIContent(blocks) {
+  const parts = [];
+  let text = "";
+  let hasImage = false;
+  for (const b of blocks) {
+    if (!b || typeof b !== "object") continue;
+    if (b.type === "text" && typeof b.text === "string") {
+      text += b.text;
+      parts.push({ type: "text", text: b.text });
+    } else if (b.type === "document") {
+      const note = "[document omitted: document input is not supported upstream]";
+      text += note;
+      parts.push({ type: "text", text: note });
+    } else if (b.type === "image") {
+      const url = imageUrlFor(b);
+      if (url) {
+        hasImage = true;
+        parts.push({ type: "image_url", image_url: { url } });
+      }
+    }
+  }
+  return hasImage ? parts : text;
+}
+
+function toolResultText(content, isError) {
+  let text;
+  if (typeof content === "string") text = content;
+  else if (Array.isArray(content)) {
+    const parts = [];
+    for (const p of content) {
+      if (!p || typeof p !== "object") continue;
+      if (p.type === "text" && typeof p.text === "string") parts.push(p.text);
+      else if (p.type === "image") {
+        const mt = p.source?.media_type || "image";
+        parts.push(`[image omitted: tool returned ${mt} content; image input is not supported upstream]`);
+      } else if (p.type === "document") {
+        parts.push("[document omitted: document input is not supported upstream]");
+      }
+    }
+    text = parts.join("\n");
+  } else text = content == null ? "" : JSON.stringify(content);
+  if (isError) text = text ? `[tool error]\n${text}` : "[tool error]";
+  return text;
+}
+
 // ---------------------------------------------------------------- env block
 // The gateway requires "<env>" plus a "Working directory:" line. We send the
 // full four-line OpenCode block so the shape matches the CLI.
@@ -312,22 +383,40 @@ const PROP_RENAME = {
   notebook_path: "notebookPath",
 };
 
-function renameSchema(node, parentKey = "") {
-  if (Array.isArray(node)) {
-    if (parentKey === "required") {
-      return node.map((x) => (typeof x === "string" && PROP_RENAME[x]) || x);
-    }
-    return node.map((x) => renameSchema(x, parentKey));
+function topLevelPropRename(schema) {
+  const props = schema && typeof schema === "object" && schema.properties &&
+    typeof schema.properties === "object" && !Array.isArray(schema.properties) ? schema.properties : null;
+  const fwd = new Map();
+  if (!props) return fwd;
+  const keys = new Set(Object.keys(props));
+  for (const k of Object.keys(props)) {
+    const nk = PROP_RENAME[k];
+    if (nk && nk !== k && !keys.has(nk)) fwd.set(k, nk);
   }
-  if (node && typeof node === "object") {
-    const out = {};
-    for (const [k, v] of Object.entries(node)) {
-      const nk = (parentKey === "properties" || parentKey === "") && PROP_RENAME[k] ? PROP_RENAME[k] : k;
-      out[nk] = renameSchema(v, k);
+  return fwd;
+}
+
+// Rename only the top-level tool argument properties (and their required
+// entries) to match unrenameArgs. Nested schema properties are left untouched
+// because response arguments are only unrenamed at the top level. Colliding
+// names (e.g. both file_path and path present) are not renamed.
+function renameSchema(node, isTop = true) {
+  if (Array.isArray(node)) return node.map((x) => renameSchema(x, false));
+  if (!node || typeof node !== "object") return node;
+  const out = {};
+  const fwd = isTop ? topLevelPropRename(node) : null;
+  for (const [k, v] of Object.entries(node)) {
+    if (isTop && k === "properties" && fwd && v && typeof v === "object" && !Array.isArray(v)) {
+      const props = {};
+      for (const [pk, pv] of Object.entries(v)) props[fwd.get(pk) || pk] = renameSchema(pv, false);
+      out.properties = props;
+    } else if (isTop && k === "required" && Array.isArray(v)) {
+      out.required = v.map((x) => (typeof x === "string" && fwd?.get(x)) || x);
+    } else {
+      out[k] = renameSchema(v, false);
     }
-    return out;
   }
-  return node;
+  return out;
 }
 
 const DUMMY_READ = {
@@ -381,6 +470,15 @@ function buildTools(tools) {
       hasBash = true;
     } else {
       up = "t_" + Buffer.from(origName).toString("hex");
+      // OpenAI function names are capped at 64 chars. Long MCP names are
+      // mapped to a deterministic 34-char hash; the per-request map reverses it.
+      if (up.length > 64) {
+        let n = 0;
+        do {
+          up = "t_" + createHash("sha256").update(n ? `${origName}\0${n}` : origName).digest("hex").slice(0, 32);
+          n++;
+        } while (upToOrig.has(up) && upToOrig.get(up) !== origName);
+      }
     }
     upToOrig.set(up, origName);
     origToUp.set(origName, up);
@@ -404,19 +502,15 @@ function buildTools(tools) {
     upToOrig.set("bash", null);
   }
 
+  const fwdProps = new Map();
   const revProps = new Map();
   for (const [origName, t] of origTools) {
-    const props = Object.keys(t.input_schema?.properties || {});
-    const propSet = new Set(props);
-    const rev = new Map();
-    for (const k of props) {
-      const nk = PROP_RENAME[k];
-      if (nk && !propSet.has(nk)) rev.set(nk, k);
-    }
-    revProps.set(origName, rev);
+    const fwd = topLevelPropRename(t.input_schema || {});
+    fwdProps.set(origName, fwd);
+    revProps.set(origName, new Map([...fwd].map(([orig, up]) => [up, orig])));
   }
 
-  return { tools: out, upToOrig, origToUp, origTools, revProps };
+  return { tools: out, upToOrig, origToUp, origTools, fwdProps, revProps };
 }
 
 const unrenameToolName = (state, upName) => state.upToOrig.get(upName) || upName;
@@ -451,20 +545,29 @@ function toOpenAI(body) {
     const blocks = Array.isArray(c) ? c : [];
     const toolResults = blocks.filter((b) => b && b.type === "tool_result");
     const toolUses = blocks.filter((b) => b && b.type === "tool_use");
-    const text = blocks.filter((b) => b && b.type === "text").map((b) => b.text || "").join("");
 
     if (toolResults.length) {
-      if (text.trim()) msgs.push({ role: "user", content: text });
+      // OpenAI requires tool messages immediately after the assistant tool_calls
+      // turn; sibling text/images in the Anthropic user message go after them.
       for (const tr of toolResults) {
-        let content = tr.content;
-        if (Array.isArray(content)) content = textOfContent(content);
-        else if (typeof content !== "string") content = content == null ? "" : JSON.stringify(content);
-        msgs.push({ role: "tool", tool_call_id: tr.tool_use_id || "", content: content || "" });
+        msgs.push({
+          role: "tool",
+          tool_call_id: tr.tool_use_id || "",
+          content: toolResultText(tr.content, tr.is_error === true),
+        });
+      }
+      const rest = blocks.filter((b) => b && b.type !== "tool_result");
+      if (rest.length) {
+        const content = blocksToOpenAIContent(rest);
+        if (typeof content === "string" ? content.length : content.length) {
+          msgs.push({ role: "user", content });
+        }
       }
       continue;
     }
 
     if (role === "assistant" && toolUses.length) {
+      const text = blocks.filter((b) => b && b.type === "text").map((b) => b.text || "").join("");
       const msg = { role: "assistant", content: text || null, tool_calls: [] };
       for (const tu of toolUses) {
         msg.tool_calls.push({
@@ -477,21 +580,7 @@ function toOpenAI(body) {
       continue;
     }
 
-    const images = blocks.filter((b) => b && b.type === "image" && b.source && b.source.data);
-    if (images.length) {
-      const parts = [];
-      if (text) parts.push({ type: "text", text });
-      for (const im of images) {
-        parts.push({
-          type: "image_url",
-          image_url: { url: `data:${im.source.media_type || "image/png"};base64,${im.source.data}` },
-        });
-      }
-      msgs.push({ role, content: parts });
-      continue;
-    }
-
-    msgs.push({ role, content: text });
+    msgs.push({ role, content: blocksToOpenAIContent(blocks) });
   }
 
   const { route: model, echo: echoModel } = pickModel(body);
@@ -503,8 +592,19 @@ function toOpenAI(body) {
   for (const m of out.messages) {
     if (m.role === "assistant" && Array.isArray(m.tool_calls)) {
       for (const tc of m.tool_calls) {
-        const up = state.origToUp.get(tc.function.name);
+        const origName = tc.function.name;
+        const up = state.origToUp.get(origName);
         if (up) tc.function.name = up;
+        const fwd = state.fwdProps.get(origName);
+        if (fwd && fwd.size) {
+          let args;
+          try { args = JSON.parse(tc.function.arguments || "{}"); } catch { args = null; }
+          if (args && typeof args === "object" && !Array.isArray(args)) {
+            const renamed = {};
+            for (const [k, v] of Object.entries(args)) renamed[fwd.get(k) || k] = v;
+            tc.function.arguments = JSON.stringify(renamed);
+          }
+        }
       }
     }
   }
@@ -515,6 +615,7 @@ function toOpenAI(body) {
     else if (tc.type === "tool" && tc.name) {
       out.tool_choice = { type: "function", function: { name: state.origToUp.get(tc.name) || tc.name } };
     } else if (tc.type === "auto") out.tool_choice = "auto";
+    else if (tc.type === "none") out.tool_choice = "none";
   }
 
   if (body.max_tokens) {
@@ -522,7 +623,7 @@ function toOpenAI(body) {
   }
   if (body.temperature != null) out.temperature = body.temperature;
   if (body.top_p != null) out.top_p = body.top_p;
-  if (body.stop_sequences) out.stop = body.stop_sequences;
+  if (Array.isArray(body.stop_sequences) && body.stop_sequences.length) out.stop = body.stop_sequences;
   return { payload: out, state, model, echoModel };
 }
 
@@ -545,7 +646,7 @@ function upstreamHeaders(sid) {
 }
 
 function isRetryable(status) {
-  return status === 0 || [403, 408, 409, 425, 428, 429, 500, 502, 503, 504, 529].includes(status);
+  return status === 0 || [408, 409, 425, 428, 429, 500, 502, 503, 504, 529].includes(status);
 }
 
 function parseRetryAfter(res) {
@@ -576,20 +677,22 @@ function parseContextError(detail) {
   // Gateway: "Your request resulted in more tokens than this model's maximum
   // context length allows. Please reduce the length of the messages or run
   // compaction." (no numbers; caller falls back to body-size estimate)
-  const m2 = /context length[^\d]*(\d+)/i.exec(detail);
+  const m2 = /context length[^\d]{0,80}?(\d+)\s*tokens?/i.exec(detail);
   if (m2) return { tokens: null, limit: Number(m2[1]) };
   return null;
 }
 
 function isContextError(status, detail) {
-  return status === 400 && /context length|context_length_exceeded|too long|too large|maximum context|more tokens than this model/i.test(detail);
+  // Avoid generic "too long"/"too large": upstream uses those for e.g. tool
+  // names/descriptions, which must not trigger Claude Code compaction.
+  return status === 400 && /context length|context_length_exceeded|maximum context|more tokens than this model|prompt is too long|input too long|context limit/i.test(detail);
 }
 
 // Header-arrival timeout scaled to body size: a 1M-token (~5.5MB) request takes
 // 10-40s for the upstream to start responding, while small requests should fail
 // fast on a dead proxy exit. 8s base + 2s per 100KB of body, capped at 180s.
 function attemptTimeoutFor(bodyStr) {
-  return Math.min(180_000, ATTEMPT_TIMEOUT_MS + Math.ceil(bodyStr.length / 100_000) * 2000);
+  return Math.min(180_000, ATTEMPT_TIMEOUT_MS + Math.ceil(Buffer.byteLength(bodyStr) / 100_000) * 2000);
 }
 
 // One upstream attempt with a header-arrival timeout. The abort timer is
@@ -694,16 +797,39 @@ async function callUpstream(bodyStr, model, sessionId, sessionKey) {
   return { error: lastErr };
 }
 
+async function readChunk(reader) {
+  let timer;
+  try {
+    return await Promise.race([
+      reader.read(),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => {
+          reject(Object.assign(new Error(`upstream body idle timeout after ${BODY_IDLE_TIMEOUT_MS}ms`), { name: "TimeoutError" }));
+          try { reader.cancel().catch(() => {}); } catch {}
+        }, BODY_IDLE_TIMEOUT_MS);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 function mapFinish(reason, hasTool) {
-  if (hasTool || reason === "tool_calls") return "tool_use";
   if (reason === "length") return "max_tokens";
+  if (reason === "content_filter" || reason === "refusal") return "refusal";
+  if (hasTool) return "tool_use";
   return "end_turn";
 }
 
 function parseAndUnrenameArgs(state, upName, rawArgs) {
-  let args = {};
-  try { args = JSON.parse(rawArgs || "{}"); } catch { args = {}; }
-  return unrenameArgs(state, upName, args);
+  try {
+    const args = JSON.parse(rawArgs || "{}");
+    if (!args || typeof args !== "object" || Array.isArray(args)) throw new Error("arguments must be a JSON object");
+    return unrenameArgs(state, upName, args);
+  } catch {
+    try { appendFileSync(LOG_FILE, `${new Date().toISOString()} warn malformed tool arguments name=${String(upName).slice(0, 64)}\n`); } catch {}
+    return null;
+  }
 }
 
 function anthropicError(type, message, status, headers = {}) {
@@ -724,28 +850,40 @@ function promptTooLongError(tokens, limit, extraHeaders = {}) {
 // rate_limit_error: Claude Code shows a "switch model" prompt for that type.
 function upstreamErrorResponse(e, model, bodyBytes) {
   if (e.promptTooLong) {
-    const tokens = e.tokens ?? Math.ceil(bodyBytes / 4);
     const limit = e.limit ?? effectiveTokenLimit(model);
+    // Upstream said the prompt is over the limit even when no token count was
+    // present; keep N > M so Claude Code reliably recognizes the format.
+    const tokens = e.tokens ?? Math.max(Math.ceil(bodyBytes / 4), limit + 1);
     return promptTooLongError(tokens, limit);
   }
   if (e.status === 429) {
-    return anthropicError(
-      "api_error",
-      `upstream free-tier quota exhausted on every fresh proxy exit for ${model}; retry shortly`,
-      500,
-      { "x-should-retry": "true" }
-    );
+    const quota = /FreeUsageLimitError|free usage limit|quota/i.test(e.detail || "");
+    const message = quota
+      ? `upstream free-tier quota exhausted on every available transport for ${model}; retry shortly`
+      : `upstream rate limited (429) for ${model}: ${e.detail}`;
+    return anthropicError("api_error", message, 500, { "x-should-retry": "true" });
   }
-  if (e.status === 403 || e.status === 0 || e.status >= 500) {
+  if (e.status === 403) {
+    if (/abuse|free tier|FreeTier/i.test(e.detail || "")) {
+      return anthropicError("api_error", `upstream 403: ${e.detail}`, 500, { "x-should-retry": "true" });
+    }
+    return anthropicError("permission_error", `upstream 403: ${e.detail}`, 403);
+  }
+  if (e.status === 401) {
+    return anthropicError("authentication_error", `upstream 401: ${e.detail}`, 401);
+  }
+  if (e.status === 0 || e.status >= 500) {
+    const retry = isRetryable(e.status);
     return anthropicError(
       "api_error",
       `upstream ${e.status || "unreachable"}: ${e.detail}`,
       e.status >= 500 ? e.status : 500,
-      { "x-should-retry": "true" }
+      retry ? { "x-should-retry": "true" } : {}
     );
   }
   const status = e.status && e.status >= 400 && e.status < 500 ? e.status : 502;
-  return anthropicError("api_error", `upstream ${e.status}: ${e.detail}`, status);
+  const retry = isRetryable(e.status) ? { "x-should-retry": "true" } : {};
+  return anthropicError(status === 400 ? "invalid_request_error" : "api_error", `upstream ${e.status}: ${e.detail}`, status, retry);
 }
 
 // ---------------------------------------------------------------- server
@@ -766,6 +904,11 @@ Bun.serve({
         auth: !!AUTH,
         proxy_attempts: PROXY_ATTEMPTS,
         attempt_timeout_ms: ATTEMPT_TIMEOUT_MS,
+        stream_idle_timeout_ms: BODY_IDLE_TIMEOUT_MS,
+        user_agent: UA_VERSION,
+        retries: MAX_ATTEMPTS,
+        network_fail_limit: NETWORK_FAIL_LIMIT,
+        sessions_cached: sessions.size,
         byte_caps: Object.fromEntries(MODELS.map((m) => [m, byteCapFor(m)])),
         effective_token_limits: Object.fromEntries(MODELS.map((m) => [m, effectiveTokenLimit(m)])),
       });
@@ -774,32 +917,47 @@ Bun.serve({
     if (AUTH) {
       const xa = (req.headers.get("x-api-key") || "").trim();
       const au = (req.headers.get("authorization") || "").replace(/^Bearer\s+/i, "").trim();
-      if (xa !== AUTH && au !== AUTH) {
+      if (!safeEqual(xa, AUTH) && !safeEqual(au, AUTH)) {
         return anthropicError("authentication_error", "bad or missing x-api-key", 401);
       }
     }
 
-    if (path === "/v1/messages/count_tokens" || path === "/messages/count_tokens") {
+    if ((path === "/v1/messages/count_tokens" || path === "/messages/count_tokens") && req.method === "POST") {
       try {
         const body = await req.json();
+        if (!body || typeof body !== "object" || Array.isArray(body)) {
+          return anthropicError("invalid_request_error", "body must be a JSON object", 400);
+        }
+        if (typeof body.model !== "string" || !body.model.trim()) {
+          return anthropicError("invalid_request_error", "model is required", 400);
+        }
+        if (!Array.isArray(body.messages) || body.messages.length === 0) {
+          return anthropicError("invalid_request_error", "messages must be a non-empty array", 400);
+        }
         // Calibrated on the 3.0.0 lane's cl100k-like tokenizer: realistic
         // English prose measured 5.32 JSON bytes/token (5.5MB -> 1,035,946
         // tokens). bytes/4 overestimated by ~33% and made Claude Code compact a
         // ~1M-token session prematurely. Symbol-dense content is denser than
         // this and may be underestimated; the gateway's real 400 (mapped to
         // "prompt is too long: N tokens > M maximum") is the backstop.
-        return Response.json({ input_tokens: Math.max(1, Math.floor(JSON.stringify(body).length / 5.3)) });
+        const bytes = Buffer.byteLength(JSON.stringify(body));
+        return Response.json({ input_tokens: Math.max(1, Math.floor(bytes / 5.3)) });
       } catch {
-        return Response.json({ input_tokens: 1 });
+        return anthropicError("invalid_request_error", "invalid JSON body", 400);
       }
     }
 
     if (path === "/v1/models" && req.method === "GET") {
       return Response.json({
         object: "list",
+        has_more: false,
+        first_id: MODELS[0] || null,
+        last_id: MODELS[MODELS.length - 1] || null,
         data: MODELS.map((m) => ({
           id: m,
+          type: "model",
           display_name: m,
+          created_at: 1767225600,
           description: `OpenCode free model ${m}`,
           object: "model",
         })),
@@ -814,12 +972,47 @@ Bun.serve({
       } catch {
         return anthropicError("invalid_request_error", "invalid JSON body", 400);
       }
+      if (!body || typeof body !== "object" || Array.isArray(body)) {
+        return anthropicError("invalid_request_error", "body must be a JSON object", 400);
+      }
+      if (typeof body.model !== "string" || !body.model.trim()) {
+        return anthropicError("invalid_request_error", "model is required", 400);
+      }
+      if (!Array.isArray(body.messages)) {
+        return anthropicError("invalid_request_error", "messages must be an array", 400);
+      }
+      if (body.messages.length === 0) {
+        return anthropicError("invalid_request_error", "messages must not be empty", 400);
+      }
+      if (body.messages.some((m) => !m || typeof m !== "object" || Array.isArray(m))) {
+        return anthropicError("invalid_request_error", "each message must be an object", 400);
+      }
+      const allowedRoles = new Set(["user", "assistant", "system"]);
+      if (body.messages.some((m) => !allowedRoles.has(m.role))) {
+        return anthropicError("invalid_request_error", "message role must be user, assistant, or system", 400);
+      }
+      if (body.tools !== undefined && (!Array.isArray(body.tools) || body.tools.some((t) => !t || typeof t !== "object" || Array.isArray(t)))) {
+        return anthropicError("invalid_request_error", "tools must be an array of objects", 400);
+      }
+      if (body.system !== undefined && typeof body.system !== "string" && !Array.isArray(body.system)) {
+        return anthropicError("invalid_request_error", "system must be a string or array", 400);
+      }
+      if (body.stream !== undefined && typeof body.stream !== "boolean") {
+        return anthropicError("invalid_request_error", "stream must be a boolean", 400);
+      }
+      if (body.max_tokens === undefined) {
+        return anthropicError("invalid_request_error", "max_tokens is required", 400);
+      }
+      if (typeof body.max_tokens !== "number" || !Number.isFinite(body.max_tokens) || body.max_tokens <= 0) {
+        return anthropicError("invalid_request_error", "max_tokens must be a positive number", 400);
+      }
 
       const mid = "msg_" + crypto.randomUUID().replace(/-/g, "").slice(0, 24);
       const { payload, state, model: requestedModel, echoModel } = toOpenAI(body);
-      const wantStream = body.stream !== false;
+      const wantStream = body.stream === true;
       const bodyStr = JSON.stringify(payload);
       const bodyBytes = Buffer.byteLength(bodyStr);
+      const inputEstimate = Math.max(1, Math.floor(bodyBytes / 5.3));
       const cap = byteCapFor(requestedModel);
       const tokenLimit = effectiveTokenLimit(requestedModel);
 
@@ -844,60 +1037,77 @@ Bun.serve({
         return resp;
       }
 
-      const finish = (reason) => mapFinish(reason, false);
-
       if (!wantStream) {
         let text = "";
         const toolsMap = new Map();
         const toolOrder = [];
         let finishReason = null, usage = { prompt_tokens: 0, completion_tokens: 0 };
+        const consume = (line) => {
+          line = line.trim();
+          if (!line.startsWith("data:")) return;
+          const data = line.slice(5).trim();
+          if (!data || data === "[DONE]") return;
+          let d;
+          try { d = JSON.parse(data); } catch { return; }
+          if (d.usage) usage = d.usage;
+          const ch = (d.choices || [])[0] || {};
+          const delta = ch.delta || {};
+          if (ch.finish_reason) finishReason = ch.finish_reason;
+          if (delta.content) text += delta.content;
+          for (const tc of delta.tool_calls || []) {
+            const k = tc.index ?? 0;
+            if (!toolsMap.has(k)) {
+              toolsMap.set(k, { id: tc.id || "call_" + crypto.randomUUID().replace(/-/g, "").slice(0, 12), name: "", args: "" });
+              toolOrder.push(k);
+            }
+            const t = toolsMap.get(k);
+            const fn = tc.function || {};
+            if (fn.name) t.name += fn.name;
+            if (fn.arguments) t.args += fn.arguments;
+          }
+        };
         try {
           const reader = r.res.body.getReader();
           const dec = new TextDecoder();
           let buf = "";
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            buf += dec.decode(value, { stream: true });
+          const drain = () => {
             let i;
             while ((i = buf.indexOf("\n")) >= 0) {
-              const line = buf.slice(0, i).trim();
+              consume(buf.slice(0, i));
               buf = buf.slice(i + 1);
-              if (!line.startsWith("data:")) continue;
-              const data = line.slice(5).trim();
-              if (data === "[DONE]") continue;
-              let d;
-              try { d = JSON.parse(data); } catch { continue; }
-              if (d.usage) usage = d.usage;
-              const ch = (d.choices || [])[0] || {};
-              const delta = ch.delta || {};
-              if (ch.finish_reason) finishReason = ch.finish_reason;
-              if (delta.content) text += delta.content;
-              for (const tc of delta.tool_calls || []) {
-                const k = tc.index ?? 0;
-                if (!toolsMap.has(k)) {
-                  toolsMap.set(k, { id: tc.id || "call_" + crypto.randomUUID().replace(/-/g, "").slice(0, 12), name: "", args: "" });
-                  toolOrder.push(k);
-                }
-                const t = toolsMap.get(k);
-                const fn = tc.function || {};
-                if (fn.name) t.name += fn.name;
-                if (fn.arguments) t.args += fn.arguments;
-              }
             }
+          };
+          while (true) {
+            const { done, value } = await readChunk(reader);
+            if (done) break;
+            buf += dec.decode(value, { stream: true });
+            drain();
           }
+          buf += dec.decode();
+          drain();
+          if (buf.trim()) consume(buf);
         } catch (e) {
+          log(502, Date.now() - t0, `stream-broke model=${requestedModel} err=${e?.name || "Error"}`);
           return anthropicError("api_error", `stream broke: ${e?.message || e}`, 502, { "x-should-retry": "true" });
+        }
+        if (!finishReason) {
+          log(502, Date.now() - t0, `stream-incomplete model=${requestedModel} bytes=${bodyBytes}`);
+          return anthropicError("api_error", "upstream stream ended before finish_reason", 502, { "x-should-retry": "true" });
         }
         const content = [];
         if (text) content.push({ type: "text", text });
+        const allowToolBlocks = finishReason !== "length" && finishReason !== "content_filter" && finishReason !== "refusal";
         for (const k of toolOrder) {
+          if (!allowToolBlocks) continue;
           const t = toolsMap.get(k);
+          if (state.upToOrig.get(t.name) === null) continue; // unoffered dummy read/bash
+          const input = parseAndUnrenameArgs(state, t.name, t.args);
+          if (input === null) continue; // malformed JSON arguments
           content.push({
             type: "tool_use",
             id: t.id,
             name: unrenameToolName(state, t.name),
-            input: parseAndUnrenameArgs(state, t.name, t.args),
+            input,
           });
         }
         const hasTool = content.some((b) => b.type === "tool_use");
@@ -927,7 +1137,7 @@ Bun.serve({
             message: {
               id: mid, type: "message", role: "assistant", model: echoModel,
               content: [], stop_reason: null, stop_sequence: null,
-              usage: { input_tokens: 0, output_tokens: 0 },
+              usage: { input_tokens: inputEstimate, output_tokens: 1 },
             },
           });
 
@@ -936,64 +1146,87 @@ Bun.serve({
           const toolOrder = [];
           let finishReason = null;
           let outTokens = 0, inTokens = 0;
+          let lastPingAt = 0;
+
+          const consume = (line) => {
+            line = line.trim();
+            if (!line.startsWith("data:")) return;
+            const data = line.slice(5).trim();
+            if (!data || data === "[DONE]") return;
+            let d;
+            try { d = JSON.parse(data); } catch { return; }
+            if (d.usage) {
+              outTokens = d.usage.completion_tokens ?? outTokens;
+              inTokens = d.usage.prompt_tokens ?? inTokens;
+            }
+            const ch = (d.choices || [])[0] || {};
+            const delta = ch.delta || {};
+            if (ch.finish_reason) finishReason = ch.finish_reason;
+
+            const reasoning = delta.reasoning_content ?? delta.reasoning;
+            if (reasoning && !textOpen && Date.now() - lastPingAt > 10000) {
+              lastPingAt = Date.now();
+              safeSend("ping", { type: "ping" });
+            }
+            const piece = delta.content;
+            if (piece) {
+              if (!textOpen) {
+                textOpen = true;
+                safeSend("content_block_start", {
+                  type: "content_block_start", index: 0,
+                  content_block: { type: "text", text: "" },
+                });
+              }
+              safeSend("content_block_delta", {
+                type: "content_block_delta", index: 0,
+                delta: { type: "text_delta", text: piece },
+              });
+            }
+            for (const tc of delta.tool_calls || []) {
+              const i = tc.index ?? 0;
+              if (!tools.has(i)) {
+                tools.set(i, {
+                  id: tc.id || "call_" + crypto.randomUUID().replace(/-/g, "").slice(0, 12),
+                  name: "", args: "",
+                });
+                toolOrder.push(i);
+              }
+              const t = tools.get(i);
+              const fn = tc.function || {};
+              if (fn.name) t.name += fn.name;
+              if (fn.arguments) t.args += fn.arguments;
+            }
+          };
 
           try {
             const reader = upstreamRes.body.getReader();
             const dec = new TextDecoder();
             let buf = "";
-            while (true) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              buf += dec.decode(value, { stream: true });
+            const drain = () => {
               let idx;
               while ((idx = buf.indexOf("\n")) >= 0) {
-                const line = buf.slice(0, idx).trim();
+                consume(buf.slice(0, idx));
                 buf = buf.slice(idx + 1);
-                if (!line.startsWith("data:")) continue;
-                const data = line.slice(5).trim();
-                if (data === "[DONE]") continue;
-                let d;
-                try { d = JSON.parse(data); } catch { continue; }
-                if (d.usage) {
-                  outTokens = d.usage.completion_tokens ?? outTokens;
-                  inTokens = d.usage.prompt_tokens ?? inTokens;
-                }
-                const ch = (d.choices || [])[0] || {};
-                const delta = ch.delta || {};
-                if (ch.finish_reason) finishReason = ch.finish_reason;
-
-                const piece = delta.content;
-                if (piece) {
-                  if (!textOpen) {
-                    textOpen = true;
-                    safeSend("content_block_start", {
-                      type: "content_block_start", index: 0,
-                      content_block: { type: "text", text: "" },
-                    });
-                  }
-                  safeSend("content_block_delta", {
-                    type: "content_block_delta", index: 0,
-                    delta: { type: "text_delta", text: piece },
-                  });
-                }
-                for (const tc of delta.tool_calls || []) {
-                  const i = tc.index ?? 0;
-                  if (!tools.has(i)) {
-                    tools.set(i, {
-                      id: tc.id || "call_" + crypto.randomUUID().replace(/-/g, "").slice(0, 12),
-                      name: "", args: "",
-                    });
-                    toolOrder.push(i);
-                  }
-                  const t = tools.get(i);
-                  const fn = tc.function || {};
-                  if (fn.name) t.name += fn.name;
-                  if (fn.arguments) t.args += fn.arguments;
-                }
               }
+            };
+            while (true) {
+              const { done, value } = await readChunk(reader);
+              if (done) break;
+              buf += dec.decode(value, { stream: true });
+              drain();
             }
+            buf += dec.decode();
+            drain();
+            if (buf.trim()) consume(buf);
           } catch (e) {
+            log(502, Date.now() - t0, `stream-broke model=${requestedModel} err=${e?.name || "Error"}`);
             safeSend("error", { type: "error", error: { type: "api_error", message: `stream broke: ${e?.message || e}` } });
+            close();
+            return;
+          }
+          if (!finishReason) {
+            log(502, Date.now() - t0, `stream-incomplete model=${requestedModel} bytes=${bodyBytes}`);
+            safeSend("error", { type: "error", error: { type: "api_error", message: "upstream stream ended before finish_reason" } });
             close();
             return;
           }
@@ -1001,10 +1234,15 @@ Bun.serve({
           if (textOpen) safeSend("content_block_stop", { type: "content_block_stop", index: 0 });
 
           let idx = textOpen ? 1 : 0;
+          let emittedTools = 0;
+          const allowToolBlocks = finishReason !== "length" && finishReason !== "content_filter" && finishReason !== "refusal";
           for (const i of toolOrder) {
+            if (!allowToolBlocks) continue;
             const t = tools.get(i);
-            const origName = unrenameToolName(state, t.name);
+            if (state.upToOrig.get(t.name) === null) continue; // unoffered dummy read/bash
             const args = parseAndUnrenameArgs(state, t.name, t.args);
+            if (args === null) continue; // malformed JSON arguments
+            const origName = unrenameToolName(state, t.name);
             safeSend("content_block_start", {
               type: "content_block_start", index: idx,
               content_block: { type: "tool_use", id: t.id, name: origName, input: {} },
@@ -1015,11 +1253,12 @@ Bun.serve({
             });
             safeSend("content_block_stop", { type: "content_block_stop", index: idx });
             idx++;
+            emittedTools++;
           }
 
           safeSend("message_delta", {
             type: "message_delta",
-            delta: { stop_reason: mapFinish(finishReason, toolOrder.length > 0), stop_sequence: null },
+            delta: { stop_reason: mapFinish(finishReason, emittedTools > 0), stop_sequence: null },
             usage: { input_tokens: inTokens, output_tokens: outTokens },
           });
           safeSend("message_stop", { type: "message_stop" });
