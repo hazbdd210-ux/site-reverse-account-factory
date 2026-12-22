@@ -12,11 +12,12 @@ REST/MCP/CLI bridges next to legacy/on-prem software without an API.
 - [`SKILL.md`](SKILL.md) — skill entrypoint, pipeline, decision tree, bridge summary
 - [`references/opencode-bridge.md`](references/opencode-bridge.md) — complete opencode-bridge manual (topology, config, API, limits, translation, session ids, rotation chain, error mapping, gateway UA lanes/shape gates, quota semantics, Claude Code setup, code map, ops checklist)
 - [`references/opencode-bridge-test-429.md`](references/opencode-bridge-test-429.md) — 429 → proxy rotation verification report (redacted)
-- [`references/opencode-bridge-test-quota.md`](references/opencode-bridge-test-quota.md) — per-IP vs global quota verdict report
+- [`references/opencode-bridge-test-quota.md`](references/opencode-bridge-test-quota.md) — per-IP vs global quota verdict report (history; per-SID 10-request wall established in the full investigation)
+- [`references/opencode-bridge-full-investigation-2026-12-22.md`](references/opencode-bridge-full-investigation-2026-12-22.md) — 10-phase empirical investigation: per-SID 10-request #11 wall, SID+IP quota lock, recovery lower bound, rate/ASN/model/direct tests, Claude Code behavior
 - [`references/bridge-anything/`](references/bridge-anything/) — vendored “Bridge Anything” skill (MIT, Artesiana): 7-step evidence-first workflow + blueprint for building REST/MCP/CLI bridges next to legacy/on-prem software without an API (REA tools, `BRIDGE.md`/`UNKNOWNS.md`/`DATA-PROTECTION.md`, read-only DB, guarded writes, OpenCoupler publishing); integration summary in [`references/bridge-anything-integration.md`](references/bridge-anything-integration.md)
 - [`references/`](references/) — other site-reverse references (captcha, temp mail, proxies, hosting)
 - [`scripts/`](scripts/) — helper scripts (including `opencode_bridge_*.mjs` test tools)
-- [`bridge/`](bridge/) — **complete sanitized bridge bundle** (opencode-bridge source + ops + docs + scripts + security note, Bridge Anything skill + README, and [`bridge/bridge-complete.zip`](bridge/bridge-complete.zip)) — no `config.json`
+- [`bridge/`](bridge/) — **complete sanitized bridge bundle** (opencode-bridge source including the 2026-12-22 per-SID rotation fix + ops + docs + scripts + security note, Bridge Anything skill + README, and [`bridge/bridge-complete.zip`](bridge/bridge-complete.zip)) — no `config.json`
 - [`assets/opencode-bridge/`](assets/opencode-bridge/) — bundled bridge source + ops files (`bridge.mjs`, `run.sh`, `config.example.json`, systemd unit, Claude Code env template, `README.md`, `FINDINGS.md`) — sanitized, no `config.json`
 - [`assets/`](assets/) — signup/CAPTCHA templates
 

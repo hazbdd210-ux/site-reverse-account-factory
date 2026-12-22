@@ -52,12 +52,15 @@ curl http://127.0.0.1:5052/health
 
 - **Strict same-model**: never switches models. The requested model string is echoed back
   verbatim (aliases like `deepseek-v4.1-flash:free` route to deepseek and echo the alias).
-- **Proxy rotation**: every upstream attempt uses a fresh sticky proxy username
+- **Proxy + SID rotation**: every upstream attempt uses a fresh sticky proxy username
   (`res-any-sid-<random>`) with `keepalive:false` + `Connection: close` to force a new TLS
   connection (and exit IP). Order: 7 fresh sticky exits → rotating proxy → direct. On 429 or
-  403-abuse it rotates to the next fresh exit and retries the same model. After 3 network
-  failures it jumps to direct. Per-attempt header timeout scales with body size:
-  8s + 2s per 100KB of body, capped at 180s (a 1M-token request takes 10–90s to return headers).
+  403-abuse it rotates to the next fresh exit and retries the same model. On a 429
+  `FreeUsageLimitError` it also generates a fresh upstream session ID, replaces the
+  conversation's cached SID, logs `sid-rotate`, and continues on the next fresh exit IP.
+  After 3 network failures it jumps to direct. Per-attempt header timeout scales with body
+  size: 8s + 2s per 100KB of body, capped at 180s (a 1M-token request takes 10–90s to return
+  headers).
 - **Errors**:
   - Upstream 400 context error or body over cap → 400 `invalid_request_error`
     `prompt is too long: N tokens > M maximum` (Claude Code triggers compaction).
@@ -68,13 +71,13 @@ curl http://127.0.0.1:5052/health
   `read` + `bash` tools, `stream: true`, anti-Claude-Code tool renaming
   (`Read`→`read`, others `t_<hex>`, args mapped back on response).
 
-## Measured gateway rules (2026-12-21)
+## Measured gateway rules (updated 2026-12-22)
 
 | Rule | Detail |
 |---|---|
 | Endpoint | `POST https://opencode.ai/inference/openai/v1/chat/completions` (`Authorization: Bearer public`) |
 | User-Agent | **Use `opencode/latest/3.0.0/cli`.** The gateway routes by UA version: 3.0.0 → cl100k-like tokenizer lane that accepts realistic English up to the true 1,048,576-token model max (5.5MB English → 200 at 1,035,946 tokens; 5.6MB → 400). 2.6.4/2.6.5/2.6.7/2.7.0 → DeepSeek-tokenizer lane (punct filler reaches 1,048,243 tokens / 200, but realistic English >~1.4MB is rejected by a gateway "run compaction" 400). 2.6.6 / `latest` / bare `opencode/cli` / no UA → 200,000-byte body cap (429). 1.0.0 → 426 UpgradeRequired. |
-| Quota | Per exit IP: ~40 requests per ~67 min window, **shared across free models** (Retry-After ~3600–4500s). Fresh sticky sid = fresh exit IP. Oversized rejected requests do not burn quota. |
+| Quota | Two count-based limits: **per upstream session ID 10 requests → #11 429 `FreeUsageLimitError` regardless of exit IP** (timeouts and overload 429s count), and **per exit IP 40 requests per window shared across free models**. A quota 429 locks both the SID and exit IP (>93.6 min quiet observed); Retry-After ~3600–4500s is randomized/advisory, not recovery time. Overload `server_error` 429 does not lock. Fresh sticky sid = fresh exit IP. Oversized rejected requests do not burn quota. |
 | deepseek-v4.1-flash-free | **True context limit 1,048,576 tokens** (upstream errors: "maximum context length is 1048576 tokens ... resulted in 1400642 tokens"; "model context limit 1048576 tokens exceeded"; 3.0.0 lane accepted 1,035,946 realistic-English tokens and rejected 1,052,592). Catalog advertises 200,000 (free-tier figure). Bridge cap: `CONTEXT_LIMIT=1048576`, `BYTE_CAP=8_000_000`. Output cap 32,000. |
 | Other free models | flint/iceman/nemotron-lightning 262,144 ctx; muse/nemotron-super 1,048,576; subq 4,194,304 (measured 1,001,190 tokens / 5MB body OK). Unmeasured small models keep a conservative 200,000-byte pre-check cap. |
 | Lanes | Chat completions work on `/inference/openai/v1/chat/completions`, `/inference/v1/chat/completions` and `/zen/v1/chat/completions` (all 200 at 1M tokens on the 3.0.0 lane, with or without `Authorization: Bearer public`). `/zen/openai/...` and `/zen/anthropic/...` → 405. `/inference/anthropic/v1/messages` accepts a native Anthropic body (tiny body with `x-api-key: public` → 200; an OpenAI-shaped body carrying `stream_options` → 400 "stream_options: requires a native Anthropic Messages target"); a 1M-token Anthropic body was not confirmed (two proxy ECONNRESETs). Non-streaming `stream:false` on chat completions → 429 `FreeUsageLimitError` on fresh exits, so `stream:true` is required. |
