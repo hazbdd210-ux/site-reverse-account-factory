@@ -3,7 +3,9 @@
 Skill for reversing website signup/login flows into Python account-creation
 automation, post-signup API clients, and hosting patterns — plus a complete
 manual for the local **opencode-bridge** (Anthropic ↔ OpenCode free-gateway
-bridge for Claude Code with `deepseek-v4.1-flash-free`, 1M-token lane).
+bridge for Claude Code with `deepseek-v4.1-flash-free`, 1M-token lane) and a
+vendored **Bridge Anything** workflow (MIT) for building evidence-first
+REST/MCP/CLI bridges next to legacy/on-prem software without an API.
 
 ## Contents
 
