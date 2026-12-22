@@ -40,7 +40,7 @@ Companion files:
 | Log | `/opt/opencode-bridge/bridge.log` (append-only; no secrets, headers or bodies) |
 | Config | `/opt/opencode-bridge/config.json` (chmod 600, 836 bytes; **never commit/zip/print**) |
 | Config template | `/opt/opencode-bridge/config.example.json` (placeholders) |
-| Source | `/opt/opencode-bridge/bridge.mjs` (1,048 lines, ~41 KB; SID-rotation fix 2026-12-22) |
+| Source | `/opt/opencode-bridge/bridge.mjs` (1,287 lines, 52,568 bytes; protocol audit patch 2026-12-22) |
 | Snapshot | `/opt/opencode-bridge/bridge-files.zip` (~17.5 KB, sanitized, config.json excluded; packaged Dec 21 20:11, **predates** the 22:01 attempt-log regex fix and later FINDINGS edits — repackage before restoring from it) |
 | Bundled copies | `assets/opencode-bridge/` in this skill holds current sanitized copies of `bridge.mjs`, `run.sh`, `config.example.json`, `opencode-bridge.service`, `claude-env.example.sh`, `README.md`, `FINDINGS.md` (no `config.json`; see its `PROVENANCE.md`) |
 | Findings | `/opt/opencode-bridge/FINDINGS.md` (21 sections, updated 2026-12-22) |
@@ -120,6 +120,7 @@ header `x-claude-code-session-id`; `metadata.user_id` JSON contains
 | `default_cooldown_ms` | `900000` | **Present but unused** by bridge.mjs (no cooldown logic) |
 | `attempt_timeout_ms` | `8000` | Base header-arrival timeout; scaled by body size |
 | `network_fail_limit` | `3` | After N network failures, skip remaining proxy exits → direct |
+| `stream_idle_timeout_ms` | `120000` (default; add to config.example) | Idle deadline per upstream body read after headers; clamped 1000–600000 |
 | `user_agent` | `opencode/latest/3.0.0/cli` | Upstream `User-Agent`; **gateway lane selector** (critical) |
 
 Models list (order as in config):
@@ -130,8 +131,11 @@ Models list (order as in config):
 
 Code defaults if keys are missing: port 5052, host 127.0.0.1, model as above,
 auth empty (no auth), retries 10, proxy_attempts 7, attempt_timeout_ms 8000,
-network_fail_limit 3, UA `opencode/latest/3.0.0/cli`, `project_id` `global`,
-`cwd` `/root`.
+network_fail_limit 3, stream_idle_timeout_ms 120000, UA
+`opencode/latest/3.0.0/cli`, `project_id` `global`, `cwd` `/root`. Numeric
+keys go through `cfgInt` (clamped: retries 1–1000, proxy_attempts 1–100,
+attempt_timeout_ms 1000–600000, network_fail_limit 1–100,
+stream_idle_timeout_ms 1000–600000).
 
 `config.example.json` replaces secrets with `<ID>`, `<password>`,
 `<bridge-auth-token>`. Never bundle `config.json` into shareable archives.
@@ -140,18 +144,19 @@ network_fail_limit 3, UA `opencode/latest/3.0.0/cli`, `project_id` `global`,
 
 ## 4. HTTP API surface
 
-Handled in `Bun.serve.fetch` (`bridge.mjs` 721–1010).
+Handled in `Bun.serve.fetch` (`bridge.mjs` 890–1281 in the final 1,287-line bridge).
 
 | Route | Auth | Behavior |
 |---|---|---|
-| `GET /health` | **No** (checked before auth) | JSON: `{ok, model, models[], proxy:bool, auth:bool, proxy_attempts, attempt_timeout_ms, byte_caps{}, effective_token_limits{}}`. Does **not** expose `user_agent`. |
-| `POST /v1/messages` and `/messages` | Yes | Anthropic Messages API; streaming (SSE) by default, non-stream if `stream:false` |
-| `POST /v1/messages/count_tokens` and `/messages/count_tokens` | Yes | `{input_tokens: max(1, floor(JSON.stringify(body).length / 5.3))}` (calibrated to 3.0.0 cl100k lane; not exact for symbol-dense text) |
-| `GET /v1/models` | Yes | `{object:"list", data:[{id, display_name, description:"OpenCode free model <id>", object:"model"}]}` |
+| `GET /health` | **No** (checked before auth) | JSON: `{ok, model, models[], proxy:bool, auth:bool, proxy_attempts, attempt_timeout_ms, stream_idle_timeout_ms, user_agent, retries, network_fail_limit, sessions_cached, byte_caps{}, effective_token_limits{}}`. Still no auth; keep port firewalled when binding 0.0.0.0. |
+| `POST /v1/messages` and `/messages` | Yes | Anthropic Messages API; **non-streaming JSON by default**, SSE only when `stream:true` (`wantStream = body.stream === true`, line 1012). Validates (967–1009): JSON object, non-empty string `model`, non-empty `messages` array of objects with role `user|assistant|system`, optional `tools` array of objects, `system` string/array, boolean `stream` if present, required positive finite `max_tokens` — 400 `invalid_request_error` on failure. |
+| `POST /v1/messages/count_tokens` and `/messages/count_tokens` | Yes | POST-only (GET falls through 404). Requires non-empty string `model` and non-empty `messages` array (400 otherwise). Valid -> `{input_tokens: max(1, floor(byteLength(JSON.stringify(body)) / 5.3))}`; invalid JSON/non-object -> 400 `invalid_request_error` (calibrated to 3.0.0 cl100k lane; not exact for symbol-dense text) |
+| `GET /v1/models` | Yes | `{object:"list", has_more:false, first_id, last_id, data:[{id, type:"model", display_name, created_at:1767225600, description:"OpenCode free model <id>", object:"model"}]}` (no capability fields) |
 | anything else | Yes (if AUTH) | 404 `not_found_error` "not found" |
 
-Auth check: `x-api-key` or `Authorization: Bearer <token>` must equal
-`auth_token`; failure → 401 `authentication_error` "bad or missing x-api-key".
+Auth check: `x-api-key` or `Authorization: Bearer <token>` compared against
+`auth_token` with constant-time `safeEqual` (273–282); failure → 401
+`authentication_error` "bad or missing x-api-key".
 Note `/health` bypasses auth, so keep port 5052 firewalled/local-only.
 
 Error envelope (all bridge-generated errors): Anthropic shape
@@ -194,7 +199,7 @@ Measured gateway truth (2026-12-21):
 - `subq-savant-1.4-free`: 5,000,000-byte body → 200 at 1,001,190 tokens.
 - Small unmeasured free models keep the conservative 200,000-byte pre-check.
 
-**Local byte gate** (before any upstream call, line 796): if
+**Local byte gate** (before any upstream call; see §16): if
 `Buffer.byteLength(JSON.stringify(openAIPayload)) > byteCapFor(requestedModel)`
 → log `too-long bytes=X/Y model=...` and return 400 `invalid_request_error`
 `prompt is too long: ceil(bytes/4) tokens > effectiveTokenLimit maximum`.
@@ -204,7 +209,7 @@ Oversized rejected requests never reach upstream and **do not burn quota**.
 
 ## 6. Model routing (strict same-model, echo requested)
 
-`pickModel(body)` (242–259): candidates are `requested`,
+`pickModel(body)` (277–290): candidates are `requested`,
 `requested` minus `opencode/` prefix, that with `:`→`-`, last path segment,
 that with `:`→`-`. First candidate present in `MODELS` becomes route; if none
 match, route defaults to `MODEL` (deepseek). The **exact requested string is
@@ -215,13 +220,13 @@ quota/failure; it rotates exit IPs and retries the same model.
 
 ---
 
-## 7. Request translation (Anthropic → OpenAI, `toOpenAI` 410–504)
+## 7. Request translation (Anthropic → OpenAI, `toOpenAI` 528–630)
 
 Upstream body shape: `{model, messages, stream:true, stream_options:{include_usage:true}, tools?, tool_choice?, max_completion_tokens?, temperature?, top_p?, stop?}`.
 Note: upstream `stream:true` is **always** set, even when the client asked for
 `stream:false`; the bridge buffers SSE and returns a normal JSON message.
 
-**System / env block** (271–281): top-level `body.system` (string or text
+**System / env block** (`withEnv` 371–384): top-level `body.system` (string or text
 blocks) becomes the first `{role:"system"}` message. If it does not match
 `/<env>[\s\S]*Working directory:/`, the bridge appends:
 
@@ -240,18 +245,33 @@ messages inside `body.messages` pass through raw (no env append).
 **Messages**:
 - string content → unchanged `{role, content}`.
 - array blocks:
-  - `tool_result` blocks → optional user text message first (if any text),
-    then one `{role:"tool", tool_call_id: tr.tool_use_id, content}` per result
-    (array content flattened to text; non-string JSON-stringified).
+  - `tool_result` blocks are emitted **first**, one `{role:"tool",
+    tool_call_id: tr.tool_use_id, content}` per result, because OpenAI requires
+    tool messages immediately after the assistant `tool_calls` turn. Content goes
+    through `toolResultText` (344–368): string kept; text array parts joined;
+    image parts become `[image omitted: tool returned <media_type> content; image
+    input is not supported upstream]`; document parts become `[document omitted:
+    document input is not supported upstream]`; `is_error:true` prefixes
+    `[tool error]`. Sibling non-tool blocks are then emitted as one user message
+    after the tool messages, preserving original text/image order.
   - assistant `tool_use` blocks → `{role:"assistant", content: text|null,
     tool_calls:[{id: id or call_<12hex>, type:"function", function:{name,
-    arguments: JSON.stringify(input)}}]}`.
-  - `image` blocks with `source.data` → OpenAI multimodal `image_url` data URL
-    (`data:<media_type>;base64,...`).
-  - plain text blocks → joined text.
-- Other Anthropic-only fields (`thinking`, `cache_control`, etc.) are dropped.
+    arguments: JSON.stringify(input)}}]}`; history tool name and top-level
+    argument keys are forward-renamed to match the upstream schema (e.g.
+    `file_path`→`path`, `old_string`→`oldString`).
+  - `image` blocks → OpenAI multimodal `image_url` part for both base64
+    (`data:<media_type>;base64,...`) and URL (`source.type:"url"` →
+    `image_url.url`). Mixed text/image blocks preserve order via
+    `blocksToOpenAIContent` (320–343); text-only arrays still collapse to a string.
+  - `document` blocks in user content → explicit text placeholder
+    `[document omitted: document input is not supported upstream]` (not silently
+    dropped).
+  - plain text blocks in other messages → joined text.
+- Other Anthropic-only fields (`thinking`, `cache_control`, `context_management`,
+  `output_config`, etc.) are dropped. A streamed `delta.reasoning_content` does
+  not become a `thinking` block; it only triggers throttled `ping` events (§11).
 
-**Tools** (`buildTools` 338–408):
+**Tools** (`buildTools` 450–514):
 - A tool named `read` (case-insensitive, first one) is sent upstream as
   `read`; `bash` likewise. If either is missing, bridge appends a neutral
   `DUMMY_READ` (`{path:string}`, required `["path"]`, `additionalProperties:false`)
@@ -259,19 +279,33 @@ messages inside `body.messages` pass through raw (no env append).
   `additionalProperties:false`) with descriptions — the gateway requires both
   names and neutral schemas.
 - Every other tool is renamed `t_` + hex of the original name (anti-Claude-Code
-  tool-shape filter).
-- Schema property renames: `file_path→path`, `old_string→oldString`,
-  `new_string→newString`, `replace_all→replaceAll`,
-  `notebook_path→notebookPath` (also rewritten in `required` arrays).
-- Assistant `tool_calls` names are renamed on the way up; tool-call names and
-  argument keys are renamed back on the response.
+  tool-shape filter). If that exceeds OpenAI's 64-char function-name limit, it is
+  deterministically hashed to `t_` + first 32 hex of sha256 (34 chars; collision
+  loop adds `<NUL><n>`).
+- Schema property renames are **top-level only** and collision-safe
+  (`topLevelPropRename`/`renameSchema` 386–449): `file_path→path`,
+  `old_string→oldString`, `new_string→newString`, `replace_all→replaceAll`,
+  `notebook_path→notebookPath` (also rewritten in `required`). If the target
+  property already exists, the source is left unchanged so neither is lost.
+  Nested schema properties are not renamed, matching top-level response
+  unrenaming (`unrenameArgs` 518–526).
+- Assistant `tool_calls` names and top-level argument keys are renamed on the way
+  up; tool-call names and argument keys are renamed back on the response.
+- Response filtering (both non-stream 1099–1114 and stream 1238–1255): a tool
+  call whose upstream name maps to `null` in `state.upToOrig` (i.e. a dummy
+  `read`/`bash` the client never offered) is skipped; a call whose arguments
+  fail JSON parse or are not an object is logged (`warn malformed tool
+  arguments name=...`) and skipped; tool blocks are suppressed entirely when
+  finish reason is `length`, `content_filter`, or `refusal`. `mapFinish` uses
+  the count of actually emitted tool blocks.
 - `tool_choice`: `{type:"any"}`→`"required"`, `{type:"tool",name}`→
-  `{type:"function",function:{name:<renamed>}}`, `{type:"auto"}`→`"auto"`;
-  other values omitted.
+  `{type:"function",function:{name:<renamed>}}`, `{type:"auto"}`→`"auto"`,
+  `{type:"none"}`→`"none"`; other values omitted.
 - `max_tokens` → `max_completion_tokens = min(max_tokens, outputCapFor(route))`;
-  `temperature`, `top_p`, `stop_sequences→stop` passed when present.
+  `temperature`, `top_p` passed when present; `stop_sequences` becomes `stop`
+  only when non-empty (empty array omitted).
 
-**Upstream request headers** (`upstreamHeaders` 507–522):
+**Upstream request headers** (`upstreamHeaders` 631–646):
 `Authorization: Bearer public` (the free-tier gateway credential, not a
 secret), `Content-Type: application/json`, `User-Agent: <config.user_agent>`,
 `x-opencode-client: cli`, `x-opencode-project: <project_id>`,
@@ -284,7 +318,7 @@ TLS connection per attempt (required for proxy exit rotation).
 
 ## 8. Session IDs & conversation caching
 
-**Exact CLI algorithm** (`sessionID()` 139–155, reverse-engineered from the
+**Exact CLI algorithm** (`sessionID()` 147–163, reverse-engineered from the
 opencode binary function X5):
 
 ```
@@ -306,7 +340,7 @@ are accepted; the counter matters only for CLI realism, bridge emulates it).
 When a test returns 429 on request #1, hash the body and verify the session
 id shape/tools/env block before blaming quota.
 
-**Conversation key** (`conversationKey` 189–205) picks a stable upstream
+**Conversation key** (`conversationKey` 197–212) picks a stable upstream
 session id per Claude Code conversation (so prompt caching works across turns
 while exit IP rotates per attempt):
 1. header `x-claude-code-session-id` → `cc:<value>`
@@ -315,12 +349,18 @@ while exit IP rotates per attempt):
    chars of first message text → `conv:<hash>`
 
 Cache `sessions` is a Map capped at `SESSION_KEEP=256`; hits are moved to the
-end, oldest key evicted. Session id is per client request, reused across
-upstream attempts of that request.
+end, oldest key evicted. Session id is reused across upstream attempts of one
+request **except** quota rotation: `callUpstream` calls `rotateSessionFor(key)`
+(233–244) on a 429 matching `FreeUsageLimitError|free usage limit`, replacing
+the cached SID with a fresh `sessionID()` and logging `sid-rotate`; subsequent
+attempts and requests use the new SID (and fresh sticky exit IP). Overload 429s
+do not rotate. Rotation is per conversation key; truly concurrent requests that
+hit the quota 429 simultaneously can race and rotate twice (benign, last write
+wins, but one request may use an already-replaced SID once).
 
 ---
 
-## 9. Attempt chain, proxy rotation, timeouts (`callUpstream` 590–664)
+## 9. Attempt chain, proxy rotation, timeouts (`callUpstream` 717–799)
 
 Transport list for one client request (when `proxy` is configured):
 
@@ -333,11 +373,15 @@ Transport list for one client request (when `proxy` is configured):
 - `rotating`: base proxy URL unchanged (no sid) = provider rotating exit.
 - `direct`: no proxy → VPS public IP (`46.62.152.43`).
 - `MAX_ATTEMPTS = retries` (10) caps loop; with 9 transports it runs ≤9.
-- Per-attempt timeout (`attemptTimeoutFor` 568–570):
-  `min(180_000, attempt_timeout_ms + ceil(bodyBytes/100_000)*2000)` ms.
+- Per-attempt timeout (`attemptTimeoutFor` 694–699):
+  `min(180_000, attempt_timeout_ms + ceil(Buffer.byteLength(bodyStr)/100_000)*2000)` ms.
   Abort timer only guards **response header arrival**; cleared as soon as
   headers arrive so long streams are not cut. (1M-token 5.5 MB request takes
-  10–90 s to start responding; base 8 s would abort it.)
+  10–90 s to start responding; base 8 s would abort it.) After headers, every
+  body read goes through `readChunk` (800–816) with an idle deadline
+  `stream_idle_timeout_ms` (config, default 120000, clamped 1000–600000); a stall
+  rejects first, then cancels the reader, and raises `upstream body idle timeout
+  after <ms>ms` (non-stream -> 502 retryable; stream -> SSE `event: error`).
 - On network error/timeout (`status=0`, code `timeout` or `neterr`):
   increment `networkFailures`; log; if direct is still ahead and
   `networkFailures >= network_fail_limit` (3), jump straight to direct;
@@ -346,11 +390,18 @@ Transport list for one client request (when `proxy` is configured):
   rotation) → map to prompt-too-long 400.
 - On HTTP 429, or 403 whose body matches `/abuse|free tier|FreeTier/i`:
   if direct → break; else sleep 50 ms and rotate to the next transport with
-  the **same model**. Retry-After is ignored (no cooldown; `parseRetryAfter`
-  exists at line 528 but is unused).
-- On other `isRetryable` statuses `[0,403,408,409,425,428,429,500,502,503,504,529]`:
-  same rotate-or-break; direct failure breaks.
-- Any other non-2xx (e.g. 400 non-context, 401, 404): return error at once.
+  the **same model**. Quota 429 (`FreeUsageLimitError|free usage limit`) also
+  rotates the conversation SID before continuing (even on direct, so the next
+  client request uses a fresh SID). Retry-After is ignored (no cooldown;
+  `parseRetryAfter` 652–660 is unused).
+- On other `isRetryable` statuses `[0,408,409,425,428,429,500,502,503,504,529]`
+  (648–650; **403 removed**): same rotate-or-break; direct failure breaks.
+- Any other non-2xx (e.g. generic 403, 400 non-context, 401, 404): return error
+  at once.
+- Config numeric knobs are parsed with `cfgInt` (79–86): non-finite/zero/negative
+  values fall back or clamp to safe bounds. Live defaults: retries 10,
+  proxy_attempts 7 when proxy set (0 otherwise), attempt_timeout_ms 8000,
+  network_fail_limit 3, stream_idle_timeout_ms 120000.
 - 2xx: log attempt, return `{res, model, attempts}`.
 
 Rotation proof (2026-12-21): pinned exhausted exit `86.195.63.207` on attempt 1
@@ -367,70 +418,93 @@ requests) are provider-side, not quota: upstream was never reached.
 
 ---
 
-## 10. Error mapping (`upstreamErrorResponse` 694–718)
+## 10. Error mapping (`upstreamErrorResponse` 851–889)
 
 The bridge never emits `rate_limit_error` (Claude Code shows a "switch model"
 prompt for it) and never forwards upstream 429 as 429.
 
 | Condition | Client HTTP | Anthropic `error.type` | Headers | Message |
 |---|---|---|---|---|
-| Upstream 400 context error, or local byte cap exceeded | 400 | `invalid_request_error` | — | `prompt is too long: N tokens > M maximum` (N parsed from upstream or `ceil(bodyBytes/4)`; M parsed or `effectiveTokenLimit(model)`) |
-| All transports returned 429 (quota/overload) | 500 | `api_error` | `x-should-retry: true` | `upstream free-tier quota exhausted on every fresh proxy exit for <model>; retry shortly` |
-| Upstream 403, network error (`status=0`), or ≥500 | 500 (or upstream status if ≥500) | `api_error` | `x-should-retry: true` | `upstream <status or unreachable>: <detail ≤500 chars>` |
-| Other upstream 4xx (400 non-context, 401, 404, …) | same 4xx (502 if no status) | `api_error` | — | `upstream <status>: <detail>` |
-| Invalid JSON body | 400 | `invalid_request_error` | — | `invalid JSON body` |
+| Upstream 400 context error, or local byte cap exceeded | 400 | `invalid_request_error` | — | `prompt is too long: N tokens > M maximum` (N parsed from upstream or `max(ceil(bodyBytes/4), limit+1)`; M parsed or `effectiveTokenLimit(model)`) |
+| All transports returned 429 (quota or overload) | 500 | `api_error` | `x-should-retry: true` | quota: `upstream free-tier quota exhausted on every available transport for <model>; retry shortly`; overload: `upstream rate limited (429) for <model>: <detail>` |
+| Upstream 403 abuse/free-tier (retried) | 500 | `api_error` | `x-should-retry: true` | `upstream 403: <detail>` |
+| Upstream 403 generic (e.g. auth) | 403 | `permission_error` | — | `upstream 403: <detail>` |
+| Upstream 401 | 401 | `authentication_error` | — | `upstream 401: <detail>` |
+| Network error (`status=0`) or 5xx | 500 for network, upstream status for ≥500 | `api_error` | `x-should-retry: true` when `isRetryable(status)` | `upstream <status or unreachable>: <detail ≤500 chars>` |
+| Other upstream 4xx (400 non-context, 404, …) | same 4xx (502 fallback) | `invalid_request_error` for 400, else `api_error` | retry header only if `isRetryable(status)` | `upstream <status>: <detail>` |
+| Invalid JSON / body shape | 400 | `invalid_request_error` | — | `invalid JSON body`, `body must be a JSON object`, etc. |
 | Missing/bad auth | 401 | `authentication_error` | — | `bad or missing x-api-key` |
 | Stream breaks after SSE started | 200 (SSE open) | `api_error` (SSE `event: error`) | — | `stream broke: <err>` |
 | Stream breaks when client asked non-stream | 502 | `api_error` | `x-should-retry: true` | `stream broke: <err>` |
+| Upstream EOF without `finish_reason` | 200 SSE error / non-stream 502 | `api_error` | non-stream `x-should-retry: true` | `upstream stream ended before finish_reason` |
 
-Exact 500 body verified (Test 5):
-`{"type":"error","error":{"type":"api_error","message":"upstream free-tier quota exhausted on every fresh proxy exit for deepseek-v4.1-flash-free; retry shortly"}}`
-with `x-should-retry: true`.
+Exact quota 500 body verified on patched copy:
+`{"type":"error","error":{"type":"api_error","message":"upstream free-tier quota exhausted on every available transport for deepseek-v4.1-flash-free; retry shortly"}}`
+with `x-should-retry: true`. Generic 403 -> 403 `permission_error` no retry;
+`MOCK_401` -> 401 `authentication_error`; `MOCK_500` -> 500 retryable.
 
-Context-error parsing (`parseContextError` 538–559) recognizes:
+Context-error parsing (`parseContextError` 662–684) recognizes:
 - `(<N> tokens) ... context length (<M>)` → `{tokens:N, limit:M}`
 - `maximum context length is <M> tokens ... resulted in <N> tokens`
 - `context limit <M> tokens` ("Input too long: model context limit ...")
-- gateway "more tokens than this model's maximum context length" (numberless →
-  falls back to `ceil(bodyBytes/4)` / effective limit)
+- gateway "context length ... <N> tokens" (numberless fallback: `max(ceil(bodyBytes/4), limit+1)`)
 
-`isContextError` triggers on 400 + regex
-`/context length|context_length_exceeded|too long|too large|maximum context|more tokens than this model/i`.
+`isContextError` (685–693) triggers on 400 + regex
+`/context length|context_length_exceeded|maximum context|more tokens than this model|prompt is too long|input too long|context limit/i`.
+Generic `too long`/`too large` was deliberately removed so upstream 400s such as
+`tool name too long: maximum is 64 characters` stay `invalid_request_error`
+instead of triggering Claude Code context compaction. A verbose gateway context
+message containing `trace_id: ...` is not parsed as the limit because the token
+pattern requires a number followed by `tokens?`.
 
 ---
 
 ## 11. Response translation (OpenAI SSE → Anthropic)
 
-**Streaming** (default; client `stream !== false`): HTTP 200
+**Streaming** (only when client sends `stream:true`; the Anthropic default when
+`stream` is omitted is non-streaming JSON): HTTP 200
 `text/event-stream; charset=utf-8`, `Cache-Control: no-cache`,
 `Connection: keep-alive`. Event order:
-1. `message_start` with `msg_<24hex>`, echoed model, empty content,
-   usage zeros.
-2. Live text deltas: on first `delta.content`, `content_block_start`
+1. `message_start` with `msg_<24hex>`, echoed model, empty content, and
+   usage `{input_tokens: max(1, floor(bodyBytes/5.3)), output_tokens: 1}` (an
+   estimate so clients tracking context from `message_start` see nonzero input;
+   final exact usage replaces it).
+2. On reasoning deltas (`delta.reasoning_content` or `delta.reasoning`) before
+   any text, emit a throttled `event: ping` (at most once per 10 s) so long
+   reasoning does not trip client idle timeouts. Reasoning text is not exposed.
+3. Live text deltas: on first `delta.content`, `content_block_start`
    (index 0, text block) then `content_block_delta` (`text_delta`) per chunk.
-3. Tool calls are **not forwarded incrementally**: upstream `delta.tool_calls`
+4. Tool calls are **not forwarded incrementally**: upstream `delta.tool_calls`
    chunks (id, name, argument fragments) are accumulated and emitted at the
    end as complete blocks, each with `content_block_start` (type `tool_use`,
    id, unrenamed name, `input:{}`), one `content_block_delta`
    (`input_json_delta` carrying the full JSON arguments after unrenaming), and
    `content_block_stop`. Indices start at 1 if text was sent, else 0.
-4. `message_delta` with `stop_reason` and `usage`
+5. `message_delta` with `stop_reason` and exact `usage`
    `{input_tokens, output_tokens}` from upstream `usage` (the
    `stream_options.include_usage` final chunk).
-5. `message_stop`.
-Upstream `data: [DONE]` skipped; malformed lines skipped. Upstream finish
-reason mapping: `tool_calls` or any tool block → `tool_use`; `length` →
-`max_tokens`; else `end_turn`.
+6. `message_stop`.
+Parser flushes `TextDecoder` and processes any trailing buffer line without a
+newline before checking finish state. Upstream `data: [DONE]` skipped;
+malformed JSON lines skipped. If upstream stream ends without `finish_reason`
+(premature EOF), the stream emits SSE `event: error` (`api_error`,
+`upstream stream ended before finish_reason`) and closes without
+`message_stop`; a body stall emits `stream broke: ...`. Upstream finish-reason
+mapping (`mapFinish` 817–823) precedence: `length` → `max_tokens`;
+`content_filter`/`refusal` → `refusal`; `hasTool` (count of emitted tool
+blocks > 0) → `tool_use`; else `end_turn`. `stop_sequence` is always `null`
+(not mapped).
 
-**Non-streaming** (client `stream:false`): bridge swallows upstream SSE,
-collects text + tool calls, returns one JSON message:
-`{id: msg_<24hex>, type:"message", role:"assistant", model: echoed,
-content:[text? , tool_use...], stop_reason, stop_sequence:null,
-usage:{input_tokens, output_tokens}}`.
+**Non-streaming** (default when `stream` omitted, or `stream:false`): bridge
+swallows upstream SSE, collects text + tool calls, flushes trailing buffer, and
+returns one JSON message: `{id: msg_<24hex>, type:"message", role:"assistant",
+model: echoed, content:[text? , tool_use...], stop_reason, stop_sequence:null,
+usage:{input_tokens, output_tokens}}`. Premature EOF without `finish_reason`
+returns 502 `api_error` + `x-should-retry: true` instead of a partial 200.
 
 ---
 
-## 12. Logging & telemetry (`attemptLog`/`log` 223–237)
+## 12. Logging & telemetry (`attemptLog`/`log` 248–268)
 
 Append-only `/opt/opencode-bridge/bridge.log`, ISO timestamps, never logs
 credentials, headers, or bodies.
@@ -443,11 +517,19 @@ credentials, headers, or bodies.
 ```
 
 - `kind=sticky` includes pinned test hooks (`sticky-pin`) in the Dec 21 log.
-- `code=` extraction (line 635, permanent improvement):
+- `/opt/opencode-bridge/bridge.log` is created/chmod 0600 at startup
+  (`appendFileSync(LOG_FILE,"",{mode:0o600}); chmodSync(LOG_FILE,0o600)`, line
+  89; fresh-file test showed mode 600).
+- `code=` extraction (`callUpstream`, permanent improvement):
   `/"code"\s*:\s*"([^"]{1,64})"/` first, else
   `/"type"\s*:\s*"(?!error")([^"]{1,64})"/` (negative lookahead skips the
   Anthropic-style `{"type":"error",...}` wrapper so quota logs read
   `code=FreeUsageLimitError` instead of `code=error`).
+- Additional lines: `warn malformed tool arguments name=<upName≤64>` when a
+  tool call's JSON arguments fail to parse or are not a JSON object (the block
+  is skipped), and `status=502 ... stream-broke model=... err=<name>` /
+  `stream-incomplete model=... bytes=...` for body/EOF failures. Request errors
+  log status/model/attempts; auth failures do not log the secret.
 - Startup line on stdout/journal: `opencode-bridge listening on
   http://<host>:<port> model=... chain=... proxy=on/off auth=on/off
   proxy_attempts=... timeout_ms=...`.
@@ -613,7 +695,9 @@ Two **independent** count-based limits plus a lock rule:
   sessionKey)` calls it on HTTP 429 matching `/FreeUsageLimitError|free usage
   limit/i`, logs `sid-rotate ... new_sid=...`, and continues to the next
   transport with a fresh sticky exit IP. Subsequent requests in the same
-  conversation reuse the rotated SID. Everything else unchanged. Verified:
+  conversation reuse the rotated SID. The later 2026-12-22 protocol patch
+  (audit report) kept this behavior and extended retry classification/error
+  mapping. Verified:
   - Health active `deepseek-v4.1-flash-free`, proxy true; sanity `hi`
     max_tokens=5 HTTP 200 (empty text from reasoning budget), max_tokens=64
     returned `OK`.
@@ -657,7 +741,7 @@ direct-exit 429):
   `~0s, 1s, 1s, 3s, 4s, 10s, 17s, 40s, 37s, 40s, 40s` (~193 s total, 11 client
   requests), then printed:
 
-  `API Error: 500 upstream free-tier quota exhausted on every fresh proxy exit for deepseek-v4.1-flash-free; retry shortly. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (127.0.0.1:5052).`
+  `API Error: 500 upstream free-tier quota exhausted on every fresh proxy exit for deepseek-v4.1-flash-free; retry shortly. This is a server-side issue, usually temporary — try again in a moment. If it persists, check your inference gateway (127.0.0.1:5052).` (patched wording: `every available transport`; same 500 + `x-should-retry: true` behavior)
 
   and exited **code 1**.
 - **No `rate_limit_error` UI, no "switch model" prompt, no 429 message** in
@@ -702,6 +786,26 @@ direct-exit 429):
     poisons that exit IP. Full numbers:
     `references/opencode-bridge-full-investigation-2026-12-22.md`; old report:
     `references/opencode-bridge-test-429.md`.
+
+- **Patched-bridge E2E (2026-12-22, Claude Code 2.1.354 headless, mock
+  upstream):**
+  - default: exit 0, usage 33/1; reasoning-only stream emits `ping`, final
+    text/usage 77/12; `MOCK_CONTENT_FILTER` exits 1 with `API Error: ...
+    safeguards flagged this message` (refusal stop_reason); `MOCK_READ_IMAGE`
+    completes the tool loop and the second tool message contains
+    `[image omitted: tool returned image/png content; ...]`.
+  - generic 403 auth: exit 1 on first request, no retry (`num_turns` 1,
+    `permission_error`); EOF without `finish_reason`: client retries until
+    timeout (exit 124, 6 POSTs) rather than silently succeeding with partial
+    text; reasoning-only truncated at max tokens: fatal max_tokens error,
+    exit 1, `num_turns` 4.
+  - Discovery probe: CC GETs `/v1/models?limit=1000` then POSTs its configured
+    model; `/v1/models` filtering to ids matching `/claude|anthropic/i` hides
+    deepseek from the listing (cache file records the one matching entry), but
+    in isolated headless config it still requested `claude-opus-5-6`; with a
+    deepseek-only upstream list it still requested `claude-opus-5-6` and made
+    no cache file. Set `ANTHROPIC_MODEL` explicitly (docs already recommend
+    this); see audit report for details.
 
 ---
 
@@ -748,48 +852,71 @@ Raw evidence: `/opt/opencode-bridge/FINDINGS.md`;
 
 ---
 
-## 16. Code map (`/opt/opencode-bridge/bridge.mjs`, 1,048 lines; +32 lines for SID-rotation fix 2026-12-22)
+## 16. Code map (`/opt/opencode-bridge/bridge.mjs`, patched 1,287 lines)
+
+Line ranges as of the 2026-12-22 protocol patch (`bridge.mjs` in
+`assets/opencode-bridge/`, exact copy of live after swap; `PROVENANCE.md`
+records sha256/line count).
 
 | Lines | Section |
 |---|---|
-| 1–49 | Header comment (design notes; quota comments are historical/stale — §13 has the verified per-SID-10 + per-IP-40 semantics) |
-| 50–133 | Config load, constants, `OUTPUT_CAP`/`CONTEXT_LIMIT`/`BYTE_CAP`, `outputCapFor`, `byteCapFor`, `contextLimitFor`, `effectiveTokenLimit` |
-| 135–162 | `B62`, `sessionID()` (exact CLI algorithm) |
-| 164–179 | `freshStickyProxy()`, `SESSION_KEEP`/`sessions` cache |
-| 181–235 | `fnv1a`, `conversationKey`, `sessionFor`, `rotateSessionFor` (256-entry session cache) |
-| 238–267 | `attemptLog`, `sidRotateLog`, `log`, `sse`, `sleep` |
-| 269–292 | `pickModel` (strict route + echo), `textOfContent` |
-| 294–304 | `ENV_BLOCK`, `withEnv` |
-| 306–432 | `PROP_RENAME`, `renameSchema`, `DUMMY_READ`, `DUMMY_BASH`, `buildTools`, `unrenameToolName`, `unrenameArgs` |
-| 434–527 | `toOpenAI` (Anthropic → OpenAI body) |
-| 529–545 | `upstreamHeaders` |
-| 547–589 | `isRetryable`, `parseRetryAfter` (unused), `parseContextError`, `isContextError` |
-| 591–612 | `attemptTimeoutFor`, `attemptFetch` (AbortController header timeout, proxy, keepalive:false) |
-| 614–695 | `callUpstream` (transport chain, retry/SID-rotation/network-fail logic) |
-| 697–749 | `mapFinish`, `parseAndUnrenameArgs`, `anthropicError`, `promptTooLongError`, `upstreamErrorResponse` |
-| 751–1042 | `Bun.serve`: `/health` (760–772), auth (774–780), `count_tokens` (782–795), `/v1/models` (797–807), `/v1/messages` (809–1038: body byte gate 824–836, upstream call 838, error map 840+, stream branch 916–1038), 404 (1040) |
-| 1044–1048 | startup log line |
+| 1–52 | Header comment (design notes; quota comments are historical/stale — §13 has the verified per-SID-10 + per-IP-40 semantics) |
+| 54–140 | Config load (`cfgInt` clamp 79–86, `STREAM_IDLE_TIMEOUT_MS` 88, log chmod 89), constants, `OUTPUT_CAP`/`CONTEXT_LIMIT`/`BYTE_CAP`, `outputCapFor`, `byteCapFor`, `contextLimitFor`, `effectiveTokenLimit` |
+| 142–185 | `B62`, `sessionID()` (exact CLI algorithm), `base62`, `freshStickyProxy()` |
+| 187–245 | `SESSION_KEEP`/`sessions`, `fnv1a`, `conversationKey`, `sessionFor`, `rotateSessionFor` (256-entry session cache) |
+| 248–307 | `attemptLog`, `sidRotateLog`, `log`, `sse`, `sleep`, `safeEqual` (constant-time auth), `pickModel`, `textOfContent` |
+| 309–368 | `imageUrlFor`, `blocksToOpenAIContent` (order-preserving, image URL/base64, document placeholder), `toolResultText` (image/document placeholder, `[tool error]`) |
+| 368–384 | `ENV_BLOCK`, `withEnv`, system env handling |
+| 386–526 | `PROP_RENAME`, `topLevelPropRename`, `renameSchema` (top-level only, collision-safe), `DUMMY_READ`, `DUMMY_BASH`, `buildTools` (deterministic >64-char name hashing), `unrenameToolName`, `unrenameArgs` |
+| 528–630 | `toOpenAI` (Anthropic → OpenAI body; tool_results first, images preserved/placeholder, history tool name+arg renaming, tool_choice none/auto/any/tool, empty stop omitted, max_completion_tokens clamp, thinking/output_config dropped) |
+| 631–646 | `upstreamHeaders` |
+| 648–693 | `isRetryable` (403 excluded), `parseRetryAfter` (unused), `parseContextError`, `isContextError` (narrowed) |
+| 694–716 | `attemptTimeoutFor` (Buffer.byteLength), `attemptFetch` (AbortController header timeout, proxy, keepalive:false) |
+| 717–799 | `callUpstream` (transport chain, retry/SID-rotation/network-fail logic; generic 403 fails fast, abuse 403 retried, quota 429 rotates SID) |
+| 800–834 | `readChunk` (idle body deadline), `mapFinish` (`length` → `max_tokens`, `content_filter`/`refusal` → `refusal`, then `hasTool`), `parseAndUnrenameArgs` (returns `null` and warns on malformed/non-object args) |
+| 835–889 | `anthropicError`, `promptTooLongError`, `upstreamErrorResponse` (401 auth, 403 generic permission_error, 403 abuse 500 retryable, 400 invalid_request_error, 429 quota/overload split, 5xx/status-0 retryable) |
+| 890–1281 | `Bun.serve`: `/health` (898), auth via `safeEqual` (920), `count_tokens` (925–948, POST only, model + non-empty messages), `/v1/models` (950–963, Anthropic pagination fields), `/v1/messages` (965–1277: validation 967–1009, `wantStream` 1012, body byte gate, upstream call, error map, non-stream parser with trailing-buffer flush and dummy/malformed tool filtering 1099–1114, stream branch with `message_start` input estimate, reasoning ping, EOF-without-finish SSE error, dummy/malformed tool filtering 1238–1255), 404 (1279) |
+| 1283–1287 | startup log line |
 
 Known quirks / non-features:
 - **Session-ID rotation (fixed 2026-12-22):** `sessionFor(conversationKey(req,
-  body))` still maps one conversation to one upstream SID, but `callUpstream`
-  now calls `rotateSessionFor(key)` on any 429 matching
+  body))` maps one conversation to one upstream SID; `callUpstream` calls
+  `rotateSessionFor(key)` on any 429 matching
   `FreeUsageLimitError|free usage limit` — fresh `sessionID()`, cached for the
   conversation, logged as `sid-rotate` — and continues the same request on the
-  next transport with a fresh sticky exit IP. The old pinning defect (all 9
-  attempts reusing the locked SID → 500 after #11) is gone.
+  next transport with a fresh sticky exit IP. Overload 429 does not rotate.
+  Concurrent quota-429 requests on the same key may race and rotate twice
+  (last write wins; benign).
 - `default_cooldown_ms` and `parseRetryAfter` are unused (no model cooldown, no
   Retry-After honoring; Retry-After 3600–4500 is randomized/advisory anyway).
-- `/health` is unauthenticated; `/health` omits `user_agent` — read it from
-  config or check `bridge.log` behavior; trust config value.
-- `count_tokens` is a byte heuristic (`len/5.3`), not a tokenizer.
+- `/health` is unauthenticated (binds as configured; live config binds
+  `0.0.0.0`) and **now exposes** `user_agent`, `stream_idle_timeout_ms`,
+  `retries`, `network_fail_limit`, `proxy_attempts`, `sessions_cached`,
+  byte caps and effective token limits. It still omits upstream URL and
+  in-flight/request counters. Claude Code does not call `/health`; it calls
+  `GET /v1/models?limit=1000` then `POST /v1/messages?beta=true` (measured).
+- `count_tokens` is a byte heuristic (`len/5.3`), not a tokenizer; accepts POST
+  only and validates JSON/body shape (400 otherwise).
 - Unknown requested models silently route to `model` (deepseek) but echo the
   unknown name.
 - Non-stream client requests still stream upstream; tool calls are buffered
-  until the end in both modes.
-- Anthropic-specific features not translated: `thinking` blocks/signatures,
-  prompt-cache markers, tool_choice `none`/other types, native Anthropic
-  endpoint fields.
+  until the end in both modes. Stream body reads have an idle deadline
+  (`stream_idle_timeout_ms`, default 120000 ms); header wait uses the scaled
+  per-attempt timeout.
+- Anthropic-specific features not translated: `thinking`/`output_config`/
+  `context_management` request fields (dropped; reasoning_content is not
+  surfaced as thinking), thinking blocks/signatures in history, prompt-cache
+  markers, `stop_sequence` mapping (responses always `stop_sequence:null`),
+  native Anthropic endpoint fields, tool_result images (replaced with explicit
+  placeholder; sibling non-tool blocks keep images when model config allows).
+- Request `stream` defaults to non-streaming JSON per Anthropic spec; SSE only
+  when `stream:true`. `stream` must be a boolean (400 otherwise).
+- Auth comparison is constant-time (`safeEqual`); the log file is created and
+  chmod 0600 at startup; `document` blocks get an explicit placeholder; dummy
+  `read`/`bash` calls the client never offered and malformed-argument tool
+  calls are skipped rather than surfaced as `input:{}`.
+- Upstream 400 with generic `tool name too long` is no longer misclassified as
+  context-length; `mapFinish` maps `content_filter`/`refusal` to `refusal`.
 
 ---
 
@@ -837,19 +964,26 @@ Known quirks / non-features:
 Before using / changing the bridge:
 1. `systemctl is-active opencode-bridge`; `curl -s http://127.0.0.1:5052/health`
    → `ok:true`, `proxy:true`, `auth:true`, `proxy_attempts:7`,
-   `user_agent` not exposed (verify config has `opencode/latest/3.0.0/cli`).
+   `user_agent` visible (should be `opencode/latest/3.0.0/cli`),
+   `stream_idle_timeout_ms`, caps/limits. `/health` is unauthenticated and the
+   live service binds `0.0.0.0`; firewall port 5052 to trusted hosts if the
+   host has a public interface.
 2. Never print `config.json`; when editing keep mode 600 and never include it
-   in zips. Redact proxy password as `op-...REDACTED...`.
-3. After editing `bridge.mjs` (behavior change): `node --check`/syntax via Bun
-   if available, `systemctl restart opencode-bridge`, check journal + health,
-   send one small baseline request (expect log
-   `upstream-attempt 1/9 kind=sticky status=200` → `status=200 ... attempts=1`).
+   in zips. Redact proxy password as `op-...REDACTED...`. `bridge.log` is
+   chmod 0600 at startup.
+3. After editing `bridge.mjs` (behavior change): validate syntax via Bun
+   (spare-port copy or `BUN_BE_BUN=1 /root/.opencode/bin/opencode --check`),
+   `systemctl restart opencode-bridge`, check journal + health, send one small
+   baseline request with `max_tokens:64` (small max_tokens can return empty
+   text if reasoning consumes the budget) and expect
+   `upstream-attempt 1/N kind=sticky status=200` → `status=200 ... attempts=1`.
 4. If quota 429 appears on attempt 1, check session-id shape/tools/env before
-   concluding quota. If it appears on all 9 transports (`status=500
-   attempts=9`), the conversation SID has hit the per-SID 10-request quota
-   (or the IP is locked); rotation of IP alone cannot clear it because the
-   bridge reuses the SID on every attempt. A **fresh SID + fresh exit IP**
-   returns 200 immediately; the old SID/IP locks persist >93.6 min quiet
-   (Retry-After 3600–4500 is unreliable). Do not poll a locked IP/SID.
+   concluding quota. On matching quota 429 the bridge rotates the SID
+   (`sid-rotate`) and continues on a fresh sticky IP. Persistent 429 across
+   many SIDs still means exit IPs are locked; do not poll locked IPs/SIDs.
+   Logs show whether the 429 was quota or overload; overload is transient and
+   does not rotate the SID.
 5. Keep a copy of anything discovered in
-   `references/lessons-from-projects.md` and update this manual.
+   `references/lessons-from-projects.md` and update this manual. The 2026-12-22
+   protocol audit lives in
+   `references/opencode-bridge-protocol-audit-2026-12-22.md`.
