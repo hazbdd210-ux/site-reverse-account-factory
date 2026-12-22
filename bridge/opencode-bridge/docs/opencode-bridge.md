@@ -41,7 +41,7 @@ Companion files:
 | Config | `/opt/opencode-bridge/config.json` (chmod 600, 836 bytes; **never commit/zip/print**) |
 | Config template | `/opt/opencode-bridge/config.example.json` (placeholders) |
 | Source | `/opt/opencode-bridge/bridge.mjs` (1,287 lines, 52,568 bytes; protocol audit patch 2026-12-22) |
-| Snapshot | `/opt/opencode-bridge/bridge-files.zip` (~17.5 KB, sanitized, config.json excluded; packaged Dec 21 20:11, **predates** the 22:01 attempt-log regex fix and later FINDINGS edits — repackage before restoring from it) |
+| Snapshot | `/opt/opencode-bridge/bridge-files.zip` (~29.5 KB, sanitized, config.json excluded; repackaged 2026-12-22 14:23 UTC from the patched 1,287-line bridge + updated README/FINDINGS/config.example) |
 | Bundled copies | `assets/opencode-bridge/` in this skill holds current sanitized copies of `bridge.mjs`, `run.sh`, `config.example.json`, `opencode-bridge.service`, `claude-env.example.sh`, `README.md`, `FINDINGS.md` (no `config.json`; see its `PROVENANCE.md`) |
 | Findings | `/opt/opencode-bridge/FINDINGS.md` (21 sections, updated 2026-12-22) |
 | Docs | `/opt/opencode-bridge/README.md` |
