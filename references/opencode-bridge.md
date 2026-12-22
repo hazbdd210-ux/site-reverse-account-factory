@@ -529,54 +529,91 @@ Notes:
 
 ```
 Quota:    {"type":"error","error":{"type":"FreeUsageLimitError","message":"Free usage limit reached. Free models work in OpenCode (https://opencode.ai); subscribe to OpenCode Go to keep going: https://opencode."}}
-          + Retry-After ~3600–4500 s
+          + Retry-After ~3600–4500 s (randomized per response; NOT real recovery time)
 Overload: {"error":{"type":"server_error","message":"The inference service is overloaded. Please try again later."}}
-          (transient; seen once, Test 6 #86; next fresh-IP request 200; not quota)
+          + Retry-After ~7–11 s (transient; does NOT lock session or IP; still counts
+          toward the per-session 10-request quota if it occurs on that session)
 ```
 
-Only `FreeUsageLimitError` with a Retry-After signals quota. The bridge maps
-any upstream 429 (both kinds) to 500 `api_error` + `x-should-retry: true`.
+Only `FreeUsageLimitError` signals quota/lock. The bridge maps any upstream 429
+(both kinds) to 500 `api_error` + `x-should-retry: true`.
 
-### Quota semantics (verified 2026-12-22, supersedes earlier per-model/per-session guesses)
+### Quota semantics (verified 2026-12-22 by full empirical investigation — see
+`references/opencode-bridge-full-investigation-2026-12-22.md`)
 
+Two **independent** count-based limits plus a lock rule:
+
+- **Per upstream session ID: exactly 10 upstream HTTP requests, then #11 →
+  429 `FreeUsageLimitError` regardless of exit IP.** This is the **#11 wall**.
+  Fresh exit IP per request does not help; 10 s spacing does not help. Every
+  upstream request on the SID counts, including attempts that time out before
+  headers and overload `server_error` 429s. Clean fixed-SID replicates:
+  `reproB`, `rep2`, `rep5` each 10×200 then wall 1–9 all 429 on 9 unique IPs;
+  `rep4` 8×200 + 2 overload = 10 requests then wall at #11; CC15 9×200 + 1
+  timeout = 10 then wall. Fresh SID per request never walls (21/21, 50/50,
+  49/50+1 abort, 48/50 with only 1 pre-locked-IP 429 + 1 overload).
 - **Per exit IP: exactly 40 requests per window, shared across all free
-  models.** Fixed IP `88.165.115.171` (sid `82901c1f967a951d`): 40×200
-  (05:41:32.730–05:44:53Z), **#41 at 05:44:56.452Z → 429 `FreeUsageLimitError`,
-  `retry-after: 4406`**. On that exhausted IP, flint → 429 (`retry-after: 4117`)
-  and iceman → 429 (`retry-after: 3608`); fresh IPs returned 200 for flint
-  (`185.165.251.247`) and iceman (`92.208.176.224`).
-- **Not per model, not per session id, not per project id, not per account**:
-  - 40 random 40-hex project ids on one exit still hit the 40 cap.
-  - One pinned fresh IP (`86.135.3.182`, sid `0f63f94de0de5be8`) served
-    deepseek → flint → iceman → nemotron-lightning sequentially, all 200.
-  - 4 models × 5 fresh IPs = 20/20 200 with 20 unique exit IPs, zero overlap
-    with earlier tests (Test 3).
-  - 160 fresh-IP deepseek requests (Test 1: 60, Test 6: 100; ~158 distinct
-    exit IPs, ≥1 s gap, ~4 s latency): **157×200, 2 proxy-502 (upstream never
-    reached), 1 overload 429, 0 quota 429**. Across all tests ~200 requests /
-    ~180 distinct exit IPs.
-- **Retry-After / reset:** headers ranged **3602–4494 s** (~60–75 min).
-  Polling the exhausted IP every 30 s from 05:52:41 to 06:24:18Z gave
-  **60/60 × 429**; last poll was 39.4 min after the first 429 (not yet
-  recovered; header implied ~06:45–06:58Z, beyond the 47-min budget).
-- **Fresh sticky sid = fresh exit IP = fresh 40-request bucket.** Bridge
-  ignores Retry-After and rotates immediately on per-IP 429 (proven above).
-  Capacity ≈ `40 × number of distinct exit IPs` per window.
+  models.** Two independent 2026-12-22 burns: IP `31.220.145.39` 40×200
+  (07:40:21–07:43:33Z) → #41 429 ra 3674; IP `206.172.248.9` (Bell AS577)
+  40×200 (08:22:17–08:25:21Z) → #41 429 ra 4287; earlier 05:41 burn IP
+  `88.165.115.171` 40×200 → #41 429 ra 4406. Burning `31.220.145.39` made
+  `flint-v1.1-free` on that IP → 429 ra 4223, while flint (`24.231.79.33`)
+  and deepseek (`193.24.247.145`) on fresh IPs → 200: **per-IP bucket is
+  shared across free models**. One earlier 1×200 on `206.172.248.9` (07:34)
+  plus 40×200 later (08:22–08:25) shows the 40-count window resets in between
+  (exact boundary/window length untested); not a lifetime cap.
+- **A `FreeUsageLimitError` 429 locks BOTH the session ID and the exit IP that
+  received it.** After the first quota 429: same SID on fresh IPs still 429
+  (`isoA`–`isoD`, 22/23 S0 polls); fresh SIDs on that exit IP still 429
+  (post-wall probes in every replicate; poison tests: 5×200 fresh SIDs then
+  burned SID 429, then fresh SIDs 429 ra 4014/4457). Overload `server_error`
+  429 has **no** lock effect (rep4 pre4/pre6 after overload → 200).
+- **Not global / not per-ASN / not project / not rate:** 506 direct request
+  records = 365×200, 135 quota 429, 4 overload, 2 status-0, across 358 unique
+  exit IPs, no global wall. 20 fresh exits spanned 16 ASNs and zero repeated
+  /24; after burning AS577 `206.172.248.9`, a fresh AS577 IP `70.27.236.41`
+  and fresh AS812 `99.234.213.77` both returned 200. Rate: 0.3 s gap 50/50
+  200; 1 s gap 49/50 200 (+1 abort); 10 s gap 48/50 200 (+1 pre-locked IP
+  429, +1 overload); fixed SID at 10 s still walls at #11.
+- **Retry-After is randomized/advisory (3600–4500 s), not recovery time.**
+  Polling S0 every ~60 s for 20 min: 22×429 + 1 abort, 0×200, `retry-after`
+  3617–4492 with no decay. Untouched wall IP `94.73.38.223` still 429 after
+  69m03s quiet; wall IP `86.103.56.105` still 429 after 93m36s quiet (both
+  headers had predicted ~08:45–08:46 recovery). Direct VPS IP `46.62.152.43`
+  still 429 after >95 min quiet. Exact T1 (first 200 after wall) not observed
+  in the test window → lock persists >93.6 min quiet; do **not** schedule
+  retries from Retry-After, and do **not** poll (polling may refresh the lock).
 - **Oversized rejected requests do not burn quota** (429 on a 210 KB body under
   the old 200 KB lane, then small request on the same exit → 200).
 - **Dec 21 burst #11 wall explained:** bridge-mediated burst at 0.3 s gap hit
-  `FreeUsageLimitError` on all 9 transports for **21m33.6s**
-  (`21:30:47.733Z` REQ 11 first 429 → `21:52:21.301Z` attempt 1/9 sticky 200).
-  46 requests: 10×200, 36×client 500, 334 upstream attempts
-  (10×200 + 320×429 + 4 timeouts). Same-day recovery, no midnight reset →
-  transient service-wide/account-level wall, **not** per-IP and **not** a
-  daily per-model quota. Rotation cannot bypass a wall; only waiting clears
-  it. Caveat: the wall was not absolute — a 4.5 MB realistic-English request
-  succeeded mid-window at 21:44:11 on attempt 2 (sticky 200) after attempt 1
-  `neterr`; mechanism unresolved.
-- Earlier notes claiming "~40 req/IP plus a per-model daily allowance" or
-  "quota per session id" were wrong/confounded by shape-gate 429s and are
-  superseded by the above.
+  `FreeUsageLimitError` on all 9 transports for 21m33.6s. 46 requests:
+  10×200 then 36×client 500 / 334 upstream attempts (10×200 + 320×429 +
+  4 timeouts). The first 10 requests used one conversation SID (request #11
+  hit the per-SID 10-request quota); each subsequent retry reused the same
+  locked SID via `sessionFor(conversationKey(req, body))`, while rotating
+  fresh IPs and poisoning each. It was not a global/account wall; the one
+  4.5 MB mid-window 200 at 21:44:11 was likely a different shape/session path
+  (not re-measured). Caveat: exact Dec 21 session id not replayed; today's
+  controlled replicates establish the mechanism.
+- **Bridge design consequence:** `callUpstream` tries 7 fresh sticky + 1
+  rotating + 1 direct = 9 transports, **all with the same SID**
+  (`upstreamHeaders(sid)`, line 507; SID from `sessionFor(conversationKey)`,
+  line 802). On request #11 every attempt reuses the locked SID → 9×429, each
+  poisoning that attempt's exit IP; bridge returns 500 `api_error` +
+  `x-should-retry: true`; Claude Code retries 10× (11 client 500s, 99 upstream
+  429s, ~336–354 s) then exits 1.
+- **Fix direction:** rotate to a fresh valid upstream SID (with a fresh exit
+  IP) at least every 10 upstream requests / per request or per short turn,
+  track per-SID count and per-IP count separately, and treat
+  `FreeUsageLimitError` as a lock on the SID and the exit IP (never retry the
+  same SID on fresh IPs; do not trust Retry-After; avoid polling a locked IP).
+- **Fresh sticky proxy caveat:** op.wtf sticky-sid→exit-IP mapping drifts over
+  ~20–50 min; a random fresh `-sid-` can collide with a previously poisoned
+  IP (rep3 pre7 landed on old locked `109.95.141.193`; Phase 5 same-ASN try
+  drifted to Rogers). Always verify exit IP via ipify on the same sid.
+- Earlier notes claiming "not per session id", "Dec 21 was a service-wide
+  wall", or that Retry-After ~3600–4500 predicts recovery are superseded by
+  the above; the per-IP 40 finding remains correct.
 
 ---
 
@@ -609,14 +646,32 @@ direct-exit 429):
   the model to print text after each Read, DeepSeek often returns a text-only
   turn after file-1 and the session ends. Requiring "response 1..N must contain
   ONLY the single Read tool call; no text until done" yields correct
-  one-Read-per-turn loops. In a 60-file run the model made 10 sequential Read
-  calls (10×200 attempt-1 sticky) then request #11 hit an all-9-transports
-  `FreeUsageLimitError` wall → bridge 500; Claude Code retried silently 10×
-  over 383 s, showed the generic `API Error: 500`, exited 1. No 429→rotation→200
-  (fresh sticky exit per attempt means normal session traffic does not build a
-  40-request per-exit bucket; rotation needs a pinned exhausted sid). Report:
-  `/tmp/claude-crossing-verdict.md`, details in
-  `references/opencode-bridge-test-429.md`.
+  one-Read-per-turn loops. Use cwd `/root/.claude/skills/site-reverse-account-factory`
+  (running `claude` from `/root` triggers a synthetic local
+  `unrecognized_model` rejection before any API call).
+- **Controlled 15/45-file runs (2026-12-22, `/tmp/run_cc_p9.sh`):**
+  - 15-file: 9 tool calls succeeded (Bash + 8 Reads), 20 client requests
+    (9×200 + 11×500), 11 client 500s over 353.7 s after last 200 (first
+    upstream 429 08:46:39.047Z, last 500 `08:52:30.992Z`), exit 1. CC15's
+    request #3 had a 10 s upstream timeout on attempt 1 then attempt 2 200;
+    that timeout counted toward the SID's 10 upstream requests (9×200 +
+    1 timeout = 10), so the next request walled. Bridge log: 109 upstream
+    attempts = 9×200 + 1 timeout + 99×429 `FreeUsageLimitError` (77 sticky +
+    11 rotating + 11 direct).
+  - 45-file: 10 tool calls (Bash + 9 Reads), 21 client requests (10×200 +
+    11×500), 11 client 500s over 337.6 s after last 200 (first 429
+    08:53:35.083Z, last 500 08:59:10.603Z), exit 1; 109 upstream attempts =
+    10×200 + 99×429.
+  - Prior 60-file run (`/tmp/claude-crossing-verdict.md`): 10 Reads, 10×200
+    then wall, 11×500 over ~383 s, exit 1.
+  - Both runs showed the generic `API Error: 500 upstream free-tier quota
+    exhausted...`; no `rate_limit_error` UI, no model switch. Exit code 1;
+    no hang/timeout. Wall did not clear during the ~5.5–5.9 min retry window.
+  - Rotation cannot bypass the #11 wall because the bridge reuses one upstream
+    SID per conversation across all 9 fresh-IP transports and each 429 also
+    poisons that exit IP. Full numbers:
+    `references/opencode-bridge-full-investigation-2026-12-22.md`; old report:
+    `references/opencode-bridge-test-429.md`.
 
 ---
 
