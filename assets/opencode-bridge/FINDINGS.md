@@ -260,13 +260,15 @@ See `/tmp/1m-hunt-results.md` for the full per-attempt tables. Headlines:
 ## 2026-12-22 protocol audit — patched behavior
 
 Audit evidence: `/tmp/audit/audit-evidence.md`, before/after JSON
-`/tmp/audit/before-after-old.json` vs `-new.json`; full report in skill
+`/tmp/audit/before-after-old.json` vs `-new.json` and final round-2 matrix
+`/tmp/audit/ba-old-run.json` vs `ba-new-run.json`; full report in skill
 `references/opencode-bridge-protocol-audit-2026-12-22.md`.
 
 Confirmed original defects and fixes now in `bridge.mjs`:
 - Tool-result images were dropped (and sibling user blocks reordered); user URL-source
-  images were dropped. Now tool_result images become explicit omission placeholders,
-  `is_error` is surfaced, sibling blocks keep order, and URL images are forwarded.
+  images and `document` blocks were dropped. Now tool_result images/documents become
+  explicit omission placeholders, `is_error` is surfaced, sibling blocks keep order,
+  URL images are forwarded, and user `document` blocks get a placeholder.
 - Truncated SSE (no trailing newline) and premature EOF without `finish_reason` were
   reported as complete 200 end_turn. Parser now flushes trailing buffer/decoder and errors
   on missing finish_reason (stream SSE error; non-stream 502 retryable).
@@ -276,19 +278,32 @@ Confirmed original defects and fixes now in `bridge.mjs`:
 - `isContextError` matched any "too long"/"too large" 400 (e.g. tool-name-too-long) and
   `parseContextError` parsed trace ids as limits. Narrowed regex and token patterns.
 - `content_filter` finished as `end_turn`; now `refusal`.
+- `mapFinish` checked `hasTool` before `length`/`content_filter`, so truncated tool calls
+  were reported as `tool_use` with `{}` args; precedence is now `length` →
+  `content_filter`/`refusal` → `hasTool`, and tool blocks are suppressed on those reasons.
+- Malformed/non-object tool arguments were emitted as `input:{}`; now logged (tool name
+  only) and the block is skipped. Dummy `read`/`bash` calls not offered by the client are
+  filtered out instead of leaking as tool_use.
+- `stream` omitted defaulted to SSE (and `"false"` string also SSE); now non-streaming JSON
+  by default, SSE only for `stream:true`, non-boolean `stream` → 400.
+- Request validation now requires `model`, non-empty `messages` of objects with valid
+  roles, optional `tools` objects, `system` string/array, positive finite `max_tokens`;
+  `count_tokens` requires `model` + non-empty `messages`, POST-only, 400 on bad JSON.
 - `message_start` usage 0/0; now input estimate and output_tokens 1, exact usage in
   `message_delta`.
 - Body stall after headers was unbounded for outbound fetch; now `stream_idle_timeout_ms`
   idle deadline (default 120000, min 1000).
-- `count_tokens` accepted any method/invalid JSON as 200; now POST-only + 400 invalid JSON.
-- `/v1/models` missing list fields; `/health` missing debug fields; shape validation added
-  to `/v1/messages`; log file chmod 0600.
+- `/v1/models` missing list fields; `/health` missing debug fields; log file created/chmod
+  0600 at startup; auth compare constant-time `safeEqual`; numeric config clamped by `cfgInt`.
 
 Remaining known gaps (intentionally not patched): Anthropic `thinking` blocks/signatures
-and `reasoning_content` are not translated (only a throttled ping is emitted); `tool_choice`
-other than auto/any/tool/none handling remains partial; prompt caching markers ignored;
-`parseRetryAfter`/`default_cooldown_ms` still unused; `/health` remains unauthenticated and
-live config binds 0.0.0.0 (keep firewalled); auth compare is plain `!==`; per-conversation
-SID map rotation can race under truly concurrent requests; dummy `read`/`bash` tools and
-`<env>` block are gateway shape-gate requirements; `bridge.log` still records full SIDs;
+and `reasoning_content` are not translated (only a throttled ping is emitted);
+`message_start` input_tokens is a calibrated estimate, not upstream usage;
+`stop_sequence` is never mapped; `/v1/models` lacks Anthropic capability fields; prompt
+caching markers and most other Anthropic-only fields ignored; `parseRetryAfter`/
+`default_cooldown_ms` still unused; `/health` remains unauthenticated and live config binds
+0.0.0.0 (keep firewalled); per-conversation SID map rotation can race under truly
+concurrent requests; dummy `read`/`bash` tools and `<env>` block remain gateway shape-gate
+requirements; overload-429 retries consume per-SID quota; streaming tool calls are
+buffered (no incremental `input_json_delta`); `bridge.log` still records full SIDs;
 Claude Code model discovery filters out non-claude IDs (set `ANTHROPIC_MODEL`).

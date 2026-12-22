@@ -24,5 +24,6 @@
   "default_cooldown_ms": 900000,
   "attempt_timeout_ms": 8000,
   "network_fail_limit": 3,
+  "stream_idle_timeout_ms": 120000,
   "user_agent": "opencode/latest/3.0.0/cli"
 }

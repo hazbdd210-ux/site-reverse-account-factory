@@ -73,6 +73,9 @@ curl http://127.0.0.1:5052/health
   - Upstream 400 context error or local byte cap → 400 `invalid_request_error`
     `prompt is too long: N tokens > M maximum` (Claude Code triggers compaction).
   - Invalid JSON / body shape → 400 `invalid_request_error` (never a Bun HTML 500).
+    `/v1/messages` requires string `model`, non-empty `messages` of objects with role
+    `user|assistant|system`, optional `tools` array of objects, `system` string/array,
+    boolean `stream` if present, and positive finite `max_tokens`.
   - All transports 429 (quota or overload) → 500 `api_error` with `x-should-retry: true`
     (never `rate_limit_error`). Quota and overload messages are distinguished; only
     `FreeUsageLimitError` rotates the upstream SID.
@@ -82,31 +85,40 @@ curl http://127.0.0.1:5052/health
     `invalid_request_error`; other 4xx pass through as `api_error`; network errors and
     5xx → `api_error` (5xx status preserved) with `x-should-retry: true` when retryable.
 - **Protocol fixes (2026-12-22 audit):**
+  - Non-streaming JSON is the default when `stream` is omitted; SSE only when
+    `stream: true` (Anthropic spec default; non-boolean `stream` → 400).
   - `tool_result` images are retained as an explicit
     `[image omitted: tool returned <media_type> content; image input is not supported upstream]`
     placeholder in the tool message, `is_error` prefixes `[tool error]`, and sibling user
     blocks are emitted in original order after the tool messages. URL-source user images
-    are forwarded as `image_url`.
+    are forwarded as `image_url`. `document` blocks get an explicit
+    `[document omitted: document input is not supported upstream]` placeholder.
   - Tool schema renaming is top-level only, collision-safe (e.g. both `file_path` and
     `path`), and applied to assistant history tool arguments. Tool names longer than 64
     chars are deterministically hashed to `t_<32 hex>` and unrenamed on the way back.
-  - `tool_choice: {"type":"none"}` maps to `"none"`; empty `stop_sequences` is omitted.
+  - `tool_choice` maps `none`/`auto`/`any`/`tool` to OpenAI equivalents; empty
+    `stop_sequences` is omitted.
   - Streaming flushes the final decoder/trailing buffer, handles a last line without a
     newline, and emits an `event: error` (non-stream: 502 `api_error` +
     `x-should-retry: true`) when upstream ends without `finish_reason`.
-  - `finish_reason` `content_filter`/`refusal` maps to Anthropic `refusal`; `length` maps
-    to `max_tokens`.
+  - `finish_reason` precedence: `length` → `max_tokens`; `content_filter`/`refusal` →
+    `refusal`; then emitted tool blocks → `tool_use`; else `end_turn`. Tool blocks are
+    suppressed on `length`/`content_filter`/`refusal`; malformed or non-object tool
+    arguments are logged (tool name only) and the block skipped; dummy `read`/`bash`
+    calls not offered by the client are filtered out.
   - `delta.reasoning_content` emits a throttled `event: ping` before text so long reasoning
     does not trip client idle timeouts; reasoning text itself is still not exposed as
     Anthropic `thinking` blocks.
   - `message_start` reports an input estimate (`bodyBytes/5.3`) and `output_tokens: 1`;
     `message_delta` carries exact upstream usage. A `stream_idle_timeout_ms` idle deadline
     (default 120000) now bounds body stalls after headers.
-  - Request validation for object/messages/tools/system/max_tokens; `count_tokens` is
-    POST-only and rejects invalid JSON; `/v1/models` includes Anthropic list/model fields;
-    `/health` also reports `stream_idle_timeout_ms`, `user_agent`, `retries`,
-    `network_fail_limit`, and `sessions_cached`.
-  - Log file is chmod 0600 at startup; malformed tool arguments are logged (name only).
+  - Request validation for object/model/messages/roles/tools/system/stream/max_tokens;
+    `count_tokens` is POST-only, requires `model` + non-empty `messages`, and rejects
+    invalid JSON; `/v1/models` includes Anthropic list/model fields; `/health` also reports
+    `stream_idle_timeout_ms`, `user_agent`, `retries`, `network_fail_limit`, and
+    `sessions_cached`.
+  - Auth comparison uses constant-time `safeEqual`; log file is created/chmod 0600 at
+    startup; malformed tool arguments are logged (name only) and skipped.
   - New config knobs (validated/clamped): `retries`, `proxy_attempts`,
     `attempt_timeout_ms`, `network_fail_limit`, `stream_idle_timeout_ms`.
 - **Shape gates**: Bun TLS stack (runs inside the opencode binary), `ses_` session id
