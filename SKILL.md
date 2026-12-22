@@ -109,6 +109,7 @@ Turn any target site into a working auto-account creator. Output is production-r
 `opencode-bridge`) exposing Anthropic `/v1/messages` backed by OpenCode free
 models via `https://opencode.ai/inference/openai/v1` (`Bearer public`).
 Verified facts (full manual + evidence: `references/opencode-bridge.md`,
+`references/opencode-bridge-full-investigation-2026-12-22.md`,
 `references/opencode-bridge-test-429.md`,
 `references/opencode-bridge-test-quota.md`; sanitized source/ops bundle:
 `assets/opencode-bridge/`):
@@ -130,13 +131,22 @@ Verified facts (full manual + evidence: `references/opencode-bridge.md`,
   transports (`proxy_attempts=7`, `retries=10`, `network_fail_limit=3`);
   body-scaled header timeout `min(180s, 8s + 2s/100KB)`; ignores Retry-After.
   Strict same-model, echoes requested model; never switches models.
-- **Quota (verified 2026-12-22):** per exit IP **40 requests/window, shared
-  across all free models** (Retry-After ~3600–4494 s); no global/daily cap;
-  occasional transient service-wide 429 wall (~21.5 min observed Dec 21,
-  rotation cannot bypass it). Two 429 bodies: quota `FreeUsageLimitError` vs
-  overload `server_error`; bridge maps any 429 → 500 `api_error` +
-  `x-should-retry: true` (never `rate_limit_error` — avoids Claude Code
-  switch-model UI).
+- **Quota (verified 2026-12-22 full investigation):** two independent limits,
+  both count-based — **per upstream session ID: exactly 10 upstream requests,
+  #11 → 429 `FreeUsageLimitError` regardless of exit IP (the #11 wall;
+  timeouts and overload 429s count)** and **per exit IP: 40 requests/window,
+  shared across all free models**; no global/ASN/rate limit observed. A
+  `FreeUsageLimitError` 429 locks **both** the session ID and exit IP for
+  >93.6 min quiet; Retry-After 3600–4500 is randomized/advisory, NOT recovery
+  time. Overload `server_error` 429 (ra ~7–11) does not lock. The bridge pins
+  one SID per conversation (`sessionFor(conversationKey)`) and rotates only
+  fresh IPs across 9 transports, so after request #11 all 9 attempts reuse the
+  locked SID and each 429 poisons another IP; all-9 429 → 500 `api_error` +
+  `x-should-retry: true`; Claude Code silently retries 10× (11×500, 99
+  upstream 429s, ~336–354 s) then exits 1 with generic `API Error: 500`.
+  Fix: rotate SID + IP at least every 10 upstream requests and treat
+  `FreeUsageLimitError` as a SID+IP lock. See
+  `references/opencode-bridge-full-investigation-2026-12-22.md`.
 - **Errors:** context overflow / local byte cap → 400 `invalid_request_error`
   `prompt is too long: N tokens > M maximum` (triggers Claude Code
   compaction); 403/network/5xx → 500 `api_error` + `x-should-retry: true`.
@@ -144,10 +154,12 @@ Verified facts (full manual + evidence: `references/opencode-bridge.md`,
   print/zip it; redact proxy password as `op-...REDACTED...`. Don't overwrite
   `/root/.claude/settings.json`.
 - **Testing:** scripts `/root/tests/ip_burn.mjs`, `probe429.mjs`,
-  `quota_burn.mjs` (copies in `scripts/opencode_bridge_*.mjs`); throttle ≥1 s
-  for quota tests, log exit IP per request via ipify on the same sticky sid,
-  wait ~22 min after a 429 storm; restore any temporary test hook and verify
-  baseline.
+  `quota_burn.mjs`, `full_inv.mjs` (copies in `scripts/opencode_bridge_*.mjs`);
+  throttle ≥1 s for quota tests, log exit IP per request via ipify on the same
+  sticky sid (sticky mapping drifts ~20–50 min and can collide with a
+  previously poisoned IP); fix one variable per test; a fresh SID + fresh IP
+  is the clean control; do not poll a locked IP/SID; restore any temporary
+  test hook and verify baseline.
 
 ## Bridge Anything (bridges to legacy/on-prem software without an API)
 
@@ -251,7 +263,7 @@ defaults `accounts/` and `outputs/` next to itself.
 | Email+password signup, then API key / provision step | `POST /api/account/ensure` before `POST /api/keys` (`references/post-signup-provisioning-and-keys.md`) |
 | No public register | Report and stop; do not invent |
 | Claude Code / Anthropic client on OpenCode free models (deepseek 1M, :5052) | Local Bun bridge `opencode-bridge`; UA `opencode/latest/3.0.0/cli`, 8 MB byte cap, 1,048,576 ctx (`references/opencode-bridge.md`) |
-| Upstream returns 429 `FreeUsageLimitError` | Check shape gate (session id/env/tools/stream) vs per-exit-IP quota (40 req/IP shared across free models) vs overload `server_error` 429; bridge rotates 7 sticky + rotating + direct, maps 429→500 `api_error` + `x-should-retry: true` (`references/opencode-bridge.md`) |
+| Upstream returns 429 `FreeUsageLimitError` | Check shape gate (session id/env/tools/stream) vs per-session-ID quota (10 upstream requests → #11 wall, fresh IP doesn't help) vs per-exit-IP quota (40 req/IP shared across free models) vs overload `server_error` 429; a quota 429 locks SID + IP >93.6 min, Retry-After 3600–4500 is unreliable; bridge pins one SID per conversation across 7 sticky + rotating + direct and maps 429→500 `api_error` + `x-should-retry: true`; fix = rotate fresh SID+IP every ≤10 requests (`references/opencode-bridge-full-investigation-2026-12-22.md`) |
 | Claude Code exits locally with "Prompt is too long" near 1M | Set `CLAUDE_CODE_MAX_CONTEXT_TOKENS=2000000`, `CLAUDE_CODE_AUTO_COMPACT_WINDOW=1900000`, `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1` (`references/opencode-bridge.md`) |
 | App/agent needs data from legacy/on-prem software with no usable API (ERP, practice/dealer/tax desktop app) | Follow Bridge Anything 7-step workflow; evidence in `BRIDGE.md`, `UNKNOWNS.md`, `DATA-PROTECTION.md`; work on a copy; vendor API → interface files → read-only DB → UI automation (`references/bridge-anything/SKILL.md`) |
 | User wants an MCP server / REST bridge / CLI for an on-prem system | Contract-first bridge layout `source/` + `service/` + thin adapters; anonymised fixtures; guarded writes (`dryRun`, idempotency, approval, audit) (`references/bridge-anything/references/bridge-blueprint.md`) |
@@ -264,7 +276,7 @@ defaults `accounts/` and `outputs/` next to itself.
 - Read `references/emailnator-mini.md` when wiring temp email.
 - Read `references/cloudflare-turnstile-camoufox.md` before writing a Turnstile solver.
 - Read `references/better-auth-otp.md` for passwordless OTP sites.
-- Read `references/opencode-bridge.md` for the complete local OpenCode free-gateway ↔ Anthropic bridge manual (topology, config, HTTP API, model/byte/token limits, translation, session ids, 9-transport rotation chain, error mapping, gateway UA lanes/shape gates, per-IP 40-request quota vs transient 429 walls, Claude Code setup/retry behavior, code map, operational checklist). Evidence appendices: `references/opencode-bridge-test-429.md` (Dec 21 429/rotation proof) and `references/opencode-bridge-test-quota.md` (Dec 22 per-IP vs global verdict).
+- Read `references/opencode-bridge.md` for the complete local OpenCode free-gateway ↔ Anthropic bridge manual (topology, config, HTTP API, model/byte/token limits, translation, session ids, 9-transport rotation chain, error mapping, gateway UA lanes/shape gates, per-session-ID 10-request #11 wall + SID/IP double lock + per-IP 40-request quota, Claude Code setup/retry behavior, code map, operational checklist). Evidence appendices: `references/opencode-bridge-full-investigation-2026-12-22.md` (10-phase empirical investigation), `references/opencode-bridge-test-429.md` (Dec 21 429/rotation proof), `references/opencode-bridge-test-quota.md` (Dec 22 per-IP 40 verdict; per-session claims superseded).
 - Read `references/bridge-anything/SKILL.md` (+ `references/bridge-anything-integration.md`) when building a REST/MCP/CLI bridge to legacy/on-prem software without an API; details in `references/bridge-anything/references/{bridge-blueprint,find-the-data,legal-and-data-protection,publish-to-opencoupler}.md`.
 - Read `references/proxy-and-bridge.md` when the signup must run through a sticky proxy (includes live provider cheat-sheets: ipfoxy, op.wtf, aeon — URL shapes, sticky/geo usernames, burnt-IP rule, health probe; op.wtf section also feeds the opencode-bridge pool).
 - Read `references/tanstack-seroval-api.md` for post-signup / SPA server-function APIs.
