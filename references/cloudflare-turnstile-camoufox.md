@@ -1,0 +1,87 @@
+# Cloudflare Turnstile with Camoufox (battle-tested recipe)
+
+Proven on nanobanana3ai.cloud (better-auth OTP) where the widget is only
+demanded when the API responds `CAPTCHA_REQUIRED`. Patchright/Playwright left
+the widget blank or stuck spinning; **Camoufox solved it reliably**.
+
+## Flow
+
+1. Never solve proactively. Send the request first without a token.
+2. If the JSON API answers with code `CAPTCHA_REQUIRED` (HTTP 200/4xx), start
+   the solver, get a token, retry the same request with header
+   `x-captcha-response: <token>` (or whatever header the site's JS uses).
+3. If the retry still wants a token, request a fresh one and retry up to 3x.
+
+## Solver setup (Camoufox)
+
+- Import lazily (`from camoufox.sync_api import Camoufox`) so modules import
+  on machines without browsers.
+- Launch headless by default, with proxy settings split into
+  `server` / `username` / `password` (playwright format). For SOCKS5 through a
+  local bridge, `server` is the bridge URL `http://127.0.0.1:<port>` (see
+  `proxy-and-bridge.md`).
+- Use `browser.new_context(...)`; one persistent context per solver instance;
+  guard with a `threading.Lock`.
+
+## Explicit-render page
+
+Serve your own HTML under the **target origin** with `page.route` (so the
+Turnstile iframe and sitekey are accepted for that host), e.g.
+`context.route("https://target.example/__turnstile__", handler)` and
+`page.goto("https://target.example/__turnstile__")`.
+
+HTML skeleton:
+
+```html
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit"></script>
+<div id="c"></div>
+<script>
+  window.__rendered = false;
+  function render() {
+    if (window.__rendered || !window.turnstile) return;   // duplicate-render guard
+    window.__rendered = true;
+    window.turnstile.render('#c', {
+      sitekey: SITEKEY,
+      callback: function (t) { window.turnstileToken = t; },
+      'error-callback': function (e) { window.turnstileError = String(e); },
+      'expired-callback': function () { window.turnstileToken = null; },
+    });
+  }
+  // wait for api.js load; fall back to polling
+  window.addEventListener('load', render);
+  setInterval(render, 500);
+</script>
+```
+
+Important: without the duplicate-render guard you get
+`Turnstile has already been rendered` and blank widgets on slow loads.
+Record `window.turnstileError` and surface it in logs.
+
+## Polling + checkbox click
+
+- Poll `window.turnstileToken` every ~0.5–0.8s up to ~60 attempts (~40–45s).
+- Some managed widgets need a real click: locate the iframe
+  `iframe[src*="challenges.cloudflare.com"]`, read `frame.bounding_box()`,
+  then `page.mouse.click(box["x"] + 20, box["y"] + box["height"] / 2)`
+  (the checkbox sits near the left edge; `x + 20` worked, `width/9` did not).
+- Re-click at most ~3 times, e.g. on attempts 2, 5, 8.
+- On success wait ~1s for the token to settle; on failure save a debug
+  screenshot (`turnstile-failure.png`) when debug is on.
+
+## Egress IP check (when using a proxy)
+
+After solving, open the public-IP endpoint in the same browser context
+(`https://api.ipify.org?format=json` or a trace endpoint) and compare with the
+IP seen by the plain HTTP client (`urllib`). If they differ, abort the signup
+attempt: the token is bound to the browser IP/session and will be rejected.
+
+## Common pitfalls
+
+- Do not put proxy credentials in the `server` URL passed to Playwright; it
+  rejects them. Split into username/password fields.
+- Sticky proxy session ids with hyphens were rejected by one provider (407) —
+  normalize `sid` to `[A-Za-z0-9]` before sending.
+- Plain HTTP proxy endpoint may time out for a target while the provider's
+  SOCKS5 endpoint works; prefer SOCKS5 via the local bridge.
+- Cache nothing across accounts when a fresh sticky IP is used; close the
+  browser/context between accounts.

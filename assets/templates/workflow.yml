@@ -1,0 +1,88 @@
+name: Create {{SITE}} Accounts
+
+on:
+  workflow_dispatch:
+    inputs:
+      count:
+        description: "Number of accounts"
+        required: true
+        default: "1"
+      proxy:
+        description: "Optional proxy override (defaults to the repo secret)"
+        required: false
+        default: ""
+      proxy_sid:
+        description: "Optional sticky session prefix (default: random per run)"
+        required: false
+        default: ""
+
+jobs:
+  create:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install deps
+        run: |
+          pip install -r requirements.txt
+          python -m patchright install chromium --with-deps
+          python -m playwright install-deps firefox
+          python -m camoufox fetch
+
+      - name: Run tests
+        run: python -m unittest discover -s tests -v
+
+      - name: Create accounts
+        env:
+          # Set the base proxy URL as repository secret, e.g. {{SITE}}_PROXY
+          PROXY: ${{ inputs.proxy || secrets.{{SITE}}_PROXY }}
+          PROXY_SID: ${{ inputs.proxy_sid }}
+        run: |
+          EXTRA_ARGS=()
+          if [ -n "$PROXY" ]; then
+            EXTRA_ARGS+=(--proxy "$PROXY")
+            if [ -n "$PROXY_SID" ]; then EXTRA_ARGS+=(--proxy-sid "$PROXY_SID"); fi
+          fi
+          if python {{site}}_auto_accounts.py \
+            -n "${{ inputs.count || 1 }}" --delay 4 -v \
+            --out accounts_out --verify-timeout 120 "${EXTRA_ARGS[@]}"; then
+            ACCOUNT_STATUS=0
+          else
+            ACCOUNT_STATUS=$?
+          fi
+          echo "ACCOUNT_EXIT_CODE=$ACCOUNT_STATUS" >> "$GITHUB_ENV"
+
+      - name: Show results (redacted)
+        if: always()
+        run: |
+          sed -E 's/(session_token=)[^[:space:]]*/\1***/' accounts_out/accounts.txt 2>/dev/null || true
+          python - <<'PY' 2>/dev/null || true
+          import json, pathlib
+          p = pathlib.Path("accounts_out/accounts.jsonl")
+          if p.exists():
+              for line in p.read_text(encoding="utf-8").splitlines():
+                  d = json.loads(line)
+                  for k in ("session_token", "session_cookie"):
+                      if d.get(k):
+                          d[k] = "***"
+                  print(json.dumps(d, ensure_ascii=False))
+          PY
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: accounts
+          path: |
+            accounts_out/
+            debug-screenshots/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Check account creation
+        if: always()
+        run: exit "${ACCOUNT_EXIT_CODE:-1}"

@@ -1,0 +1,337 @@
+# Lessons from live projects (cumulative, keep appending)
+
+Update this file after every reverse-engineering engagement with anything the
+next run should not re-learn. No secrets/tokens/cookies here.
+
+## veo3-auto-accounts (2026-12)
+
+- Sticky residential proxy per account; GitHub Actions `workflow_dispatch`
+  with proxy URL as a repo secret (`VEO3_PROXY`).
+- Proxy HTTP port timed out → SOCKS5 + local HTTP CONNECT bridge shared by
+  browser and urllib. Hyphenated `-sid-` rejected with 407 → strip to
+  alphanumerics.
+- Gmail `+alias` rejected ("Email aliases are not supported") — classify as
+  email rejection, not captcha (only CAPTCHA text means captcha); default to
+  Emailnator domain addresses; retry duplicate emails with a new address.
+- CI: never hide failures with `|| true`; preserve the account exit code in a
+  variable and fail a final step; upload debug screenshots with artifacts.
+- PR flow: branch `fix/sticky-residential-proxy`; 14 unit tests.
+
+## nanobanana3ai-auto-accounts (2026-12)
+
+- Auth: better-auth passwordless email OTP (no password). Send OTP
+  `POST /api/auth/email-otp/send-verification-otp {"email","type":"sign-in"}`;
+  sign in `POST /api/auth/sign-in/email-otp {"email","otp"}`; cookie
+  `__Secure-better-auth.session_token`.
+- Turnstile sitekey `0x4AAAAAAGm3tqsyUt1HisUA`, sent as `x-captcha-response`
+  **only after** server answers `CAPTCHA_REQUIRED`; Camoufox solved it,
+  patchright didn't. Local + CI runs often created accounts with no captcha at
+  all — keep solver lazy/fallback.
+- New account: 6 credits + one Nano Banana 3 free trial (1k, 1 image, <= 6
+  references). `GET /api/credits/balance` returns `modelTrial` too.
+- Post-signup image API (TanStack Start + Seroval): `generateImage`,
+  `getGenerationStatus`, `getLiveCreditTable`, `getMyModelTrial`,
+  `getMyEntitlements`, `getFreeQueueStatus`; reference upload via
+  `POST /api/generate/reference-images` (multipart `model` + repeated `files`
+  → `{ids}`); result download `GET /api/storage/file?key=...` needs Cookie +
+  Referer; relative URLs; `.jpg`/`.png` extension from `key`.
+- Models/prices (per image): `seedream-5-0-flash` 1k/2k = 7; `nano-banana-3`
+  10/15/22; `gpt-image-2-6` and `2-5` 4/15/19 (versions flare/sunburst,
+  sunburst requires provider apimart); `gpt-image-2` standard/medium/high
+  3/20/80 (1k), 5/41/162 (2k), 5/38/151 (4k); `gpt-image-2-standard` 4/8/11;
+  `nano-banana-2`/`2-1` 6/7/9; `nano-banana-pro` 10/10/15.
+- `quotedCredits` is per image (not multiplied by imageCount); stale quote →
+  `QUOTE_CHANGED:<price>` without charging. `INSUFFICIENT_CREDITS:max=<n>`.
+- Server fn protocol verified: POST body `{"t":tree,"f":127,"m":[]}`;
+  GET `?payload=<urlencoded JSON>`; response bare node with
+  `{result,error,context}`; error plugin `t:25 $TSR/Error` with HTTP 200.
+- Workbench UI bug/field: completed status may include `isTrial: true` even on
+  paid generations; trust `creditsUsed`/balance instead.
+- Live test plan: read-only GETs first; free trial (nano-banana-3 1k) costs 0;
+  gpt-image-2-6 1k edit with reference costs 4; seedream 7 > new-account 6
+  credits so only its `INSUFFICIENT_CREDITS` path was testable.
+- 43 unit tests (proxy, OTP extraction, auth, creator, seroval codec,
+  client payloads, uploads, polling, errors). Live-tested generation and
+  reference edit end-to-end.
+- `account` outputs: `accounts.txt` (`email<TAB>cookie`), `accounts.jsonl`.
+  API base `https://nanobanana3ai.cloud`.
+
+## protoface-auto-accounts + console.nanobanana3ai (2026-12)
+
+- **protoface.com signup**: `POST https://app.protoface.com/api/auth/register`
+  `{email,password,legalAccepted:true,turnstileToken}`; sitekey
+  `0x4AAAAAAEOWhL3JrAJGdgpI` from `GET /api/auth/signup-config` (plain GET).
+  Response `{"confirmed":false}` on 200 → requires email code; confirm via
+  `POST /api/auth/confirm {email, code}` → `{"confirmed":true}`. No token →
+  `{"code":"challenge_failed"}` HTTP 400. Then NextAuth credentials login
+  (`GET /api/auth/csrf` → `POST /api/auth/callback/credentials` form) and
+  `POST /api/keys` → `sk_live_...`. Media API `https://api.protoface.com`
+  Bearer: `POST /v1/run/{model_id}` → `GET /v1/runs/{id}/status` → `GET /v1/runs/{id}`;
+  `GET /v1/billing/quota`; `POST /v1/assets` multipart; pricing
+  `GET /v1/pricing.json` (1 credit = $0.01).
+- **protoface email rules**: `+tag` aliases rejected ("Please use an email address
+  without a plus tag"); mail.tm domains rejected (`email_not_allowed`).
+  Emailnator addresses work (domain types like `@tmpmailtor.com`, dotGmail).
+  Too many attempts from one IP → "Too many signup attempts" (use a different
+  egress IP/proxy sid).
+- **Turnstile remote solver on VPS 46.62.152.43** (FastAPI `/turnstile`
+  `{url, sitekey?}` + `X-API-Key`): the 5052 instance died because its systemd
+  unit pinned a dead proxy (`gate.aeonproxy.com:7000` → HTTP 000); fixed by
+  editing `/etc/systemd/system/turnstile.service` TS_PROXY to a live sticky
+  proxy. **Cloudflare Workers cannot fetch non-standard ports** (5052 →
+  "error code: 1003" from Cloudflare edge) and bare-IP HTTP gets 1003 too:
+  use an allowed port (8080) and a hostname (e.g. `46-62-152-43.sslip.io`).
+  The generic `main.py` CloudflareSolver never yields tokens for
+  nanobanana3ai (no widget in page DOM) or even google.com → use explicit
+  render: serve an HTML template with `api.js?render=explicit` + `turnstile.render`
+  under the target origin via `page.route(url_slash, fulfill)`, then mouse-click
+  the challenge checkbox (`frame_element().bounding_box()`, click at
+  x+20, y+h/2). Sync Camoufox `FastTurnstileSolver` (from
+  nanobanana3ai_auth.py) works; the async port on a pooled browser did not.
+  The token was accepted by nanobanana3ai's send-otp from a different IP
+  (no IP binding), so Worker→solver→site flow works.
+- **nb3-api (Pages)**: `TURNSTILE_SOLVER_URL` + `TURNSTILE_API_KEY` secrets;
+  on `CAPTCHA_REQUIRED` signup auto-calls the solver with
+  `{url: BASE_URL+'/', sitekey}` and retries send-otp with `x-captcha-response`.
+  Live: create-account ~13s, one-shot (account+generate+image) ~70s.
+- **Emailnator new API (emailnator.py v1.0)**: generate-email with ids
+  [1 domain,2 plusGmail,3 dotGmail,8 googlemail]; `plusGmail` produces real
+  `user+tag@gmail.com` aliases; message-list POST `{email,limit}`; message by
+  id; codes extracted from text near keywords. Works for protoface
+  verification mails ("Verify your Protoface email" → 6-digit code).
+- **protoface post-signup**: new account is NOT provisioned for API keys until
+  `POST /api/account/ensure {}` (referer /onboarding) → returns `org_...`;
+  then `POST /api/keys {"label":"auto"}` → 201 `{key: sk_live_...}`. Before
+  ensure, `/api/keys` → 403 `app.account_not_provisioned`. Free plan quota
+  `GET /v1/billing/quota` = 50 credits. Media `POST /v1/run/{model}` needs
+  `operation` (`image.generate` / `image.edit`) for multi-op models, and a
+  fresh free key still answers "Complete your first credit top-up or paid
+  subscription payment to enable media API generation".
+- solver VPS: turnstile.service now on **:8080** (Workers can't call :5052),
+  reachable from Workers only via hostname (`46-62-152-43.sslip.io:8080`),
+  TS_PROXY = ipfoxy sticky; explicit solve delegates to FastTurnstileSolver
+  (nanobanana3ai_auth.py copied to /opt/ts).
+
+## nanobanana3-api + nb3-api on Cloudflare Pages (2026-12)
+
+- Two separate Pages projects (JS ports of the Python creators):
+  `nanobanana3-api` (guest t2i/i2i on www.nano-banana-3.org — fresh guest
+  session per request, `device_info_first` cookie, submit `/api/generate-grsai`
+  + poll `/api/task-status-grsai?generation_id=`) and `nb3-api`
+  (nanobanana3ai.cloud accounts: `/api/nb3/generate|edit|status|balance|
+  accounts|models|price|image`, `/api/nb3/create-account`, `/api/nb3/one-shot`).
+- Accounts secret `NB3_ACCOUNTS` = lines `email<TAB>cookie`; accounts created
+  via `/api/nb3/create-account` are saved to KV `NB3_ACC` (`acct:<email>`) and
+  auto-merged into the account list. Never return cookies.
+- `/api/nb3/image?url=...&account=` proxies the site's cookie-protected
+  `/api/storage/file?key=...` (403 without cookie); returned `image_url`s are
+  rewritten to absolute `https://nanobanana3ai.cloud/...`.
+- Live verified: guest generate (~25s); nb3 generate with nano-banana-3 free
+  trial (~39s); edit with reference upload; image proxy 200 (378 KB jpeg);
+  create-account and one-shot (~70s) with auto Turnstile solving.
+- Errors fixed along the way: `this.fetchImpl(...)` → `Illegal invocation`
+  (bind), `Cannot access 'email' before initialization` (const TDZ in signup),
+  missing `await` on async `resolveAccount`, non-proxied image URLs (403),
+  worker fetch to `:5052`/bare IP → `error code: 1003` (use :8080 + sslip.io
+  hostname), secrets require redeploy to take effect.
+- Wrangler on Termux: fix shebangs with `termux-fix-shebang`, stub the
+  `@cloudflare/workerd-linux-arm64` package + patch workerd's platform map for
+  `android arm64 LE`; login via `wrangler login --device --browser false`.
+
+## Unified async "tasks" API on Pages (2026-12-20)
+
+- Pattern: `POST /api/<site>/tasks` -> create account (Emailnator+OTP+Turnstile if needed)
+  + submit upstream generation, store task in KV, return `{task_id, status:"processing", run_id}`;
+  `GET /api/<site>/tasks?id=<task_id>` polls upstream and returns outputs when done;
+  `GET /api/<site>/tasks` lists recent (prefix `task:` / `pftask:` in KV, TTL 7d).
+- Three separate Pages projects, same docs.html: `nb3-api.pages.dev/api/nb3/tasks`,
+  `nanobanana3-api.pages.dev/api/guest/tasks`, `protoface-api.pages.dev/api/protoface/tasks`.
+- Guest (nano-banana-3.org) needs the SAME guest session cookie for the status call:
+  save `client.cookieJar` to KV (`gtask:<genId>`) after submit, restore on poll
+  (fresh session + different cookie -> `{"success":false,"error":"forbidden"}`).
+- Guest free trial is now upstream-gated: `insufficient_credits`, `trial_blocked:true`,
+  `is_guest:true` even for `/api/guest/generate` -> report, don't retry.
+- Protoface Turnstile tokens: the **generic** solver call `{"url": signup}` (no sitekey,
+  real signup page) is accepted; the explicit-render+sitekey solve returns `ok:true`
+  with a 688-char token but register rejects it (`challenge_failed`). Default `sitekey=null`.
+- The Worker flow can do the whole protoface signup end-to-end: Emailnator [3,1] ->
+  register -> poll mail -> confirm -> NextAuth login -> /api/account/ensure -> /api/keys;
+  ~29s. Newly created key hits the billing gate `billing.api_payment_required` on /v1/run.
+- `wrangler pages secret bulk file.json --project-name X` works only AFTER the project
+  exists (first deploy creates it); verify with `wrangler pages secret list`.
+- `wrangler pages project create NAME --production-branch main` when project missing.
+
+## OpenCode free-model gateway (opencode.ai inference, 2026-12-21)
+
+- No signup needed: `POST https://opencode.ai/inference/openai/v1/chat/completions`
+  with `Authorization: Bearer public` serves free models (`deepseek-v4.1-flash-free`,
+  `big-pickle`, `flint-v1.1-free`, etc. — list from `opencode models`).
+- Free-tier gate #1 (transport): the gateway fingerprints the TLS/HTTP client.
+  The opencode CLI's Bun stack passes; curl, Python urllib, Bun-as-runtime fetch
+  with identical headers/body get `429 {"type":"error","error":{"type":"FreeUsageLimitError"}}`.
+  Running the client under the opencode binary (`BUN_BE_BUN=1 /root/.opencode/bin/opencode script.mjs`)
+  reproduces the CLI fingerprint and passes.
+- Free-tier gate #2 (session id): the quota is keyed off a **valid-looking optional** session id.
+  CLI format from the binary (`function X5()`): `"ses_" + 12 lowercase hex of ~(Date.now()*4096 + seq)
+  + 14 random base62` (30 chars total). Random ids (e.g. `ses_abc...` or fixed strings) -> 429;
+  freshly generated ids of that exact shape pass repeatedly (25/25).
+- Free-tier gate #3 (request shape): system message must contain an
+  `<env>\n  Working directory: ...\n</env>` block; tool list must contain a tool named `read`
+  (lowercase) with a `path` property; `stream: true` required (non-stream -> 429).
+  Headers `x-opencode-client: cli`, `x-opencode-session[-id]`, `x-session-affinity`,
+  `x-session-id`, `x-opencode-project` (32-hex) and `User-Agent: opencode/latest/<ver>/cli`.
+- Free-tier gate #4 (anti-Claude-Code filter): deterministic 429 `FreeUsageLimitError` when the
+  tool list matches Claude Code signatures: a tool named `read`/`Read` with a `file_path` property;
+  `edit`/`Edit` with `old_string`/`new_string` (even under neutral names like `foo` those props are fine,
+  but `edit{old_string}` is rejected); the pair `ReportFindings` + `ScheduleWakeup`
+  (case-insensitive prefixes); or Claude Code's full 12-tool set as-is.
+  Neutralizing tool names (`Read` -> `read`, others -> `t_<hex(name)>`) and renaming props
+  (`file_path`->`path`, `old_string`->`oldString`, `new_string`->`newString`) bypasses it;
+  map names and arg keys back on the response path.
+- Quota is per session id, not per IP: direct requests and requests through a rotating residential
+  proxy both pass with fresh valid ids (residential proxy is optional; useful if an IP gets burnt).
+- Working implementation for Claude Code: `/opt/opencode-bridge/` (Bun bridge on 127.0.0.1:5052,
+  Anthropic `/v1/messages` -> gateway, launches via `/usr/local/bin/claude-oc`,
+  systemd unit `opencode-bridge.service`). Verified: `claude -p`, streaming, Read tool call,
+  parallel calls, alternate models.
+- Dead ends tried: replaying the exact captured CLI body via curl/Python (429 -> transport gate),
+  /etc/hosts MITM capture (responses are 429 anyway unless shape matches), raw TCP relay of the
+  CLI connection (passes only for the CLI itself).
+
+Addendum (same day, bridge hardening):
+- Quota is two-layer: ~40 req / exit IP / ~67 min (Retry-After ~3600-4500s) **and** a per-model daily free allowance. During probing `deepseek-v4.1-flash-free` and `big-pickle` returned 429 on every fresh IP while `flint-v1.1-free`, `iceman-free`, `nemotron-3.5-lightning-free`, `subq-savant-1.4-free` still returned 200. A robust bridge must fall back across models and cool down exhausted ones.
+- Bun `fetch` pools connections per host: reusing a pooled connection defeats proxy IP rotation. Force a fresh connection per attempt (`keepalive:false` + `Connection: close`) and use sticky proxy usernames (`-sid-<id>`) to pin a fresh exit IP.
+- The 429 `FreeUsageLimitError` body is also used for shape-gate failures; confirm with a known-good full OpenCode-shaped request before concluding quota exhaustion.
+- Bridge should return Anthropic-shaped `prompt is too long: N tokens > M maximum` (400) when the transformed request exceeds the model byte cap so Claude Code triggers compaction instead of stalling.
+
+## OpenCode free-model gateway (opencode.ai inference, 2026-12-21)
+- Bridge at /opt/opencode-bridge/bridge.mjs, endpoint http://127.0.0.1:5052
+- Service: systemd opencode-bridge.service (auto-restart, port 5052)
+- All 10 free models available via /v1/models
+- Per-model output caps: deepseek/big-pickle/mimo = 32k; hy4 = 65k; flint/iceman/nemotron-lightning = 262k; muse = 270k; nemotron-super = 131k; subq = 4M
+- Bridge emits "prompt is too long: N tokens > M maximum" (400) for oversized requests so Claude Code compacts
+- Quota: ~40 requests/IP/~67min; bridge rotates proxy IPs (sticky -sid- → rotating → direct)
+- Claude Code env: ANTHROPIC_BASE_URL=http://127.0.0.1:5052, CLAUDE_CODE_MAX_CONTEXT_TOKENS=180000, CLAUDE_CODE_AUTO_COMPACT_WINDOW=150000
+
+### OpenCode free gateway — corrected findings (2026-12-21, second pass)
+Earlier notes in this file are partly wrong; these supersede them:
+- **Quota is per exit IP, shared across free models**: 40 requests / ~67 min / IP. On one sticky IP,
+  40 deepseek calls → 200, then flint on the same IP → 429, then deepseek → 429. Not per session id
+  and not per model. Fresh sticky proxy username (`res-any-sid-<random>`) = fresh exit IP = fresh 40.
+  Oversized rejected bodies do not burn quota.
+- **Strict same-model is the right design** (do not fall back across models): rotate to a fresh exit
+  and retry the same model; if all exits 429, return 500 `api_error` + `x-should-retry: true`
+  (never `rate_limit_error`, which makes Claude Code show a "switch model" prompt).
+- **The 200,000-byte body cap is User-Agent-dependent**: UA `opencode/latest/2.6.6/cli` triggers a
+  200KB cap (429) on deepseek; UAs 1.18.0, 1.19.0, 2.0.0, 2.1.4, 2.5.0, 2.6.5, 2.6.7, 2.7.0, 3.0.0
+  do not. Use `opencode/latest/2.6.5/cli`. gzip/zstd/chunked encodings do not bypass the cap.
+- **Real deepseek-v4.1-flash-free context ≈ 315,900 tokens** (catalog says 200,000; npm
+  dsh shim overrides to 1,048,576 — both wrong). Measured 315,905 tokens OK; 1,580,402-byte body
+  → 400 `context_length_exceeded`. 500K and 1M tokens are rejected cleanly with
+  `prompt is too long: N tokens > M maximum`. subq-savant-1.4-free accepted 1,001,190 tokens (5MB).
+- Free chat completions work on `/inference/openai/v1/chat/completions`,
+  `/inference/v1/chat/completions`, and `/zen/v1/chat/completions` (all 200 at 1M tokens with or
+  without `Authorization: Bearer public`; `/zen/openai/...` and `/zen/anthropic/...` → 405).
+  `/inference/anthropic/v1/messages` takes a native Anthropic body (tiny body → 200); sending an
+  OpenAI body with `stream_options` there returns 400 "stream_options: requires a native
+  Anthropic Messages target". `stream:false` on chat completions → 429 on fresh exits. NOTE: the
+  315,900-token claim below is superseded by the third-pass section at the end of this file (real
+  cap is 1,048,576 with UA `opencode/latest/3.0.0/cli`).
+- The CLI binary (`/root/.opencode/bin/opencode`) is a compiled Bun binary with ~18MB of plain-text
+  JS embedded at offsets ~172MB–190MB; `strings`/byte-slice extraction finds provider URLs, header
+  construction, session-id algorithm and model catalog. No client-side encoding bypass exists.
+- Bridge returns `prompt is too long: N tokens > M maximum` (400) for context overflow; echo the
+  exact requested model string (aliases like `deepseek-v4.1-flash:free` route to deepseek but echo
+  the alias). Claude Code headless works with `ANTHROPIC_BASE_URL=http://127.0.0.1:5052`.
+- Never bundle `config.json` (proxy password + bridge auth token) into shareable zips; use a
+  `config.example.json` with placeholders.
+
+### OpenCode free gateway — 1M-token breakthrough (2026-12-21, third pass; supersedes the 315,900-token claim)
+- **The ~316K "limit" on UA 2.6.5 was a gateway content-dependent check, not the model cap.**
+  The true `deepseek-v4.1-flash-free` context window is **1,048,576 tokens** (upstream errors:
+  "This model's maximum context length is 1048576 tokens. However, your messages resulted in
+  1400642 tokens." and "Input too long: model context limit 1048576 tokens exceeded").
+- **The gateway routes by User-Agent version string** (`opencode/<channel>/<version>/cli`):
+  - 2.6.6 / `latest` / bare `opencode/cli` / no UA → 200,000-byte body cap lane (429 FreeUsageLimitError).
+  - 2.6.4 / 2.6.5 / 2.6.7 / 2.7.0 → DeepSeek-tokenizer lane: punctuation filler `~!@#$%^&*()`
+    (11 chars ≈ 9 tokens) reached **1,048,243 prompt tokens (HTTP 200)** at 116,400 units
+    (1.28MB body); 116,500 units → upstream 400 "model context limit 1048576 tokens exceeded".
+    Realistic English prose is rejected by the gateway (`context_length_exceeded` "run compaction")
+    above ~1.4MB (1.4MB → 200 at 263,819 tokens; 1.5MB → 400) regardless of metadata/tail padding,
+    system/user/tail variants or gzip. That rejection is NOT a token count limit (1M punct passes).
+  - **3.0.0 → cl100k-like-tokenizer lane**: realistic English 5.5MB → **HTTP 200, prompt_tokens
+    1,035,946** (98.8% of max); 5.4MB → 200 at 1,018,315; 2.5MB → 200 at 470,909; 5.6MB
+    (~1,052,592 cl100k tokens) → 400 context_length_exceeded. 1M punct → 200 at 931,906.
+    Response ids look like `chatcmpl-<32 hex>` and usage includes cache_write fields; model is
+    still reported as `deepseek-v4.1-flash-free`, billing_source free.
+  - 1.0.0 / 0.0.1 → 426 UpgradeRequired. 2.8.0 → ECONNRESET in testing (unresolved).
+  - The update API (`GET https://opencode.ai/update/api/latest/cli/npm?current=0.0.0`) still
+    reports version 2.6.6 as latest; 3.0.0 is accepted by the gateway anyway. Other community
+    bridges (azrinaldi/opencode-free-bridge, bigdata2211it-web/opencode-free-proxy,
+    TiaraBasori/OpenCode2API, FishBottle7/opencode2dsh) scrape that update API / models.opencode.ai
+    catalog and use UAs 1.15.0–2.0.32; none documents the 3.0.0 lane.
+- **Catalog metadata is misleading**: models.dev and models.opencode.ai list
+  deepseek-v4.1-flash-free with limit context 200000 / output 32000 (free-tier figure); paid
+  siblings (deepseek-v4.1-flash / -fast / -ultra-fast / deepseek-v4-pro) list 1,000,000 context,
+  and third-party providers list 1,048,576 for the same underlying model.
+- **Claude Code E2E at 1M tokens** (v2.1.353): Claude Code pre-checks the prompt locally using a
+  rough bytes/4 estimate and exits instantly with "Prompt is too long" before any HTTP call if
+  that estimate exceeds `CLAUDE_CODE_MAX_CONTEXT_TOKENS`. Set
+  `CLAUDE_CODE_MAX_CONTEXT_TOKENS=2000000` (and `CLAUDE_CODE_AUTO_COMPACT_WINDOW=1900000`,
+  `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1`) so a 5.4MB realistic-English prompt
+  passes the client check; the bridge/upstream then counts it at the real 1,026,078 tokens and
+  returns 200 (exit 0, reply "PONG"; bridge log `status=200 ms=88947 attempts=3 bytes=5453641
+  in=1026078 out=43`). Claude Code's count_tokens usage means the bridge's count_tokens estimate
+  should be calibrated (5.3 bytes/token for realistic English, not 4) or it compacts early.
+- **Bridge changes for 1M**: CONTEXT_LIMIT deepseek = 1048576, BYTE_CAP = 8,000,000,
+  UA = `opencode/latest/3.0.0/cli`, attempt header-timeout scaled as
+  8s + 2s per 100KB of body (capped 180s) because 1M requests take 10–90s to return headers,
+  parseContextError extended for "maximum context length is N tokens ... resulted in M tokens",
+  "context limit N tokens exceeded", and the numeric-free gateway "run compaction" message.
+- Test hygiene: large uploads (5.4MB+) occasionally hit ECONNRESET at the proxy hop — retry on a
+  fresh exit returns 200/400; 1 req / 5s throttle, 60s backoff on 429, fresh sticky exit per
+  attempt, never log proxy password or bridge auth token.
+- **429/rotation verification (2026-12-21, report `/tmp/429-proxy-test-results.md`)**:
+  - `FreeUsageLimitError` 429 is overloaded: quota AND shape gate. Malformed `x-opencode-session`
+    (naive `ses_` + hex timestamp + random base62) deterministically gets 429, while the real CLI
+    format (`ses_` + 12 hex from inverted `Date.now()*0x1000n+1` BigInt + 14 base62) passes on the
+    same body/exit. When comparing quota tests, hash the body and verify the session id format
+    first — a "429 on request 1" is almost always a shape gate.
+  - Per-exit quota: 17 remaining 200s then 429 `retry-after: 4166` on a partially-used exit;
+    Retry-After varies 3600–4500s and the bridge ignores it, rotating immediately. 429 walls can
+    also be service-wide/transient (~20m43s observed: every fresh sticky + rotating + direct
+    returned 429) — rotation can't bypass a wall; bridge returns 500 `api_error` +
+    `x-should-retry: true`, never 429/rate_limit_error.
+  - Bridge has 9 transports/request: 7 fresh sticky + 1 rotating (no sid) + 1 direct (VPS IP);
+    `network_fail_limit=3`. Rotation on 429 proven by pinning attempt 1 to an exhausted sid
+    (attempt 1/9 429 `FreeUsageLimitError` → attempt 2/9 fresh sticky 200 → client 200,
+    attempts=2); hook removed after test.
+  - Claude Code 2.1.354 on bridge 500 + `x-should-retry: true` retries silently ~10 times
+    (~0,1,1,3,4,10,17,40,37,40,40 s), then prints a generic "API Error: 500 ... server-side
+    issue" (exit 1); never shows switch-model/rate_limit UI. Tool-calling E2E under normal load:
+    exit 0, 3 sticky-200 requests, correct tool outputs.
+  - Sizing: 9MB body → local byte cap 400 `prompt is too long: 2250212 tokens > 1048576 maximum`;
+    6.2MB realistic English → upstream 400 mapped to `prompt is too long: 1551451 tokens >
+    1048576 maximum`; 4.5MB → 200 (1,000,138 input tokens) after neterr rotation.
+  - Keep the attempt-log code regex extracting `"code"` or non-`"error"` `"type"` so 429 logs
+    read `code=FreeUsageLimitError`, not `code=error`.
+- **Per-IP vs global verdict (2026-12-22, report `/tmp/unlimited-verdict.md`, script
+  `/root/tests/ip_burn.mjs`)**: quota is **per exit IP = exactly 40 requests per window, shared
+  across all free models** (fixed IP 88.165.115.171: 40×200 → #41 429 `FreeUsageLimitError`
+  `retry-after: 4406`; flint/iceman also 429 on that exhausted IP; fresh IPs 200). No global
+  per-model or per-account cap at ~10/~40: 160 fresh-IP deepseek requests (60 + 100) over ~158
+  distinct exits → 157×200, 2 proxy 502, 1 overload 429 (body `server_error` "inference service
+  is overloaded", NOT quota), 0 quota 429; 4 models × 5 fresh IPs all 200; one pinned fresh IP
+  served 4 models 200. The Dec 21 burst #11 wall was a transient service-wide wall (all 9
+  transports 429 for 21m33.6s, same-day recovery, not daily); per-IP Retry-After is 3602–4494 s
+  and the IP stayed 429 through 60/60 polls over 39 min. Capacity ≈ 40 × number of distinct exit
+  IPs per window; rotation cannot bypass a service-wide wall. Two 429 body types: quota
+  `FreeUsageLimitError` vs overload `server_error`. Always log the exit IP per request
+  (ipify through the same sticky sid) and use the real CLI session-id format, else shape-gate
+  429s masquerade as quota.
+- **Full bridge manual now lives in `references/opencode-bridge.md`** (topology,
+  config, API, model limits, translation, session ids, 9-transport chain, error
+  mapping, gateway UA lanes/shape gates, quota semantics, Claude Code behavior,
+  code map, ops checklist). Evidence copies: `references/opencode-bridge-test-429.md`
+  and `references/opencode-bridge-test-quota.md`; test scripts copied to
+  `scripts/opencode_bridge_{ip_burn,probe429,quota_burn}.mjs`.

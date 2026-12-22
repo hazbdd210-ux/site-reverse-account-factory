@@ -1,0 +1,12 @@
+# Secrets / local runtime files — never commit
+config.json
+config.local.json
+.env
+.env.*
+.git-credentials
+*.log
+*.pid
+__pycache__/
+*.pyc
+node_modules/
+.DS_Store

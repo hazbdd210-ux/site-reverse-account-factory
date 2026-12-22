@@ -1,0 +1,28 @@
+# site-reverse-account-factory (Claude Code skill)
+
+Skill for reversing website signup/login flows into Python account-creation
+automation, post-signup API clients, and hosting patterns — plus a complete
+manual for the local **opencode-bridge** (Anthropic ↔ OpenCode free-gateway
+bridge for Claude Code with `deepseek-v4.1-flash-free`, 1M-token lane).
+
+## Contents
+
+- [`SKILL.md`](SKILL.md) — skill entrypoint, pipeline, decision tree, bridge summary
+- [`references/opencode-bridge.md`](references/opencode-bridge.md) — complete opencode-bridge manual (topology, config, API, limits, translation, session ids, rotation chain, error mapping, gateway UA lanes/shape gates, quota semantics, Claude Code setup, code map, ops checklist)
+- [`references/opencode-bridge-test-429.md`](references/opencode-bridge-test-429.md) — 429 → proxy rotation verification report (redacted)
+- [`references/opencode-bridge-test-quota.md`](references/opencode-bridge-test-quota.md) — per-IP vs global quota verdict report
+- [`references/`](references/) — other site-reverse references (captcha, temp mail, proxies, hosting)
+- [`scripts/`](scripts/) — helper scripts (including `opencode_bridge_*.mjs` test tools)
+- [`assets/`](assets/) — templates
+
+## Secrets
+
+No credentials, proxy passwords, cookies, or auth tokens are stored in this
+repository. `config.json` and `.env` files are ignored. Proxy passwords are
+always redacted as `op-...REDACTED...`.
+
+## Auto-sync
+
+This repository is mirrored automatically from the local skill directory by a
+systemd timer (`skill-repo-sync.timer`, every 30 s), with a secret scan before
+each commit.

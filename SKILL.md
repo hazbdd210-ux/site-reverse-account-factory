@@ -1,0 +1,248 @@
+---
+name: site-reverse-account-factory
+description: Reverse-engineer any website signup/login flow and produce a working Python account-creation automation (temp email, captcha, verify, save), plus optional post-signup API clients (e.g. TanStack Start/Seroval server functions, image generation/editing, credits), porting the flow to a hosted API (Cloudflare Pages Functions/Workers), and operating the local OpenCode free-gateway ↔ Anthropic bridge (opencode-bridge on :5052) for Claude Code with deepseek-v4.1-flash-free (1M-token UA lane, proxy rotation, quota/429 behavior, error mapping, test tooling). Use when the user asks to reverse a site for auto accounts, build an account factory, add features that use the created accounts, port signup automation, adapt an existing creator to a new domain, or work on the local opencode-bridge / Claude Code free-model gateway.
+---
+
+# Site Reverse Account Factory
+
+Turn any target site into a working auto-account creator. Output is production-ready Python following the proven architecture used for veo3-style sites.
+
+## When to activate
+
+- User gives a URL and wants auto account creation
+- User wants to port an existing creator (email + captcha + signup + verify) to a new site
+- User asks for reverse engineering of signup/auth flow
+- User wants features that run on the created accounts (e.g. generate/edit
+  images, query credits, export data, API clients) or to package the toolkit
+  into a folder/CLI
+- User says "اعمل زي المشروع ده لموقع X" or "reverse this site for accounts"
+- User asks about `/opt/opencode-bridge`, Claude Code on OpenCode free models
+  (`deepseek-v4.1-flash-free`), 1M-token prompts, or 429/quota/proxy rotation
+  through the local Anthropic bridge
+
+## Hard constraints
+
+- Never invent endpoints. Only use what network capture or page/bundle analysis shows.
+- Prefer pure HTTP (urllib/requests) after reverse. Fall back to browser only for captcha or opaque SPA auth.
+- Keep temp-email + captcha + verify + JSONL/TXT save as the default pipeline.
+- Do not store real user credentials, proxy passwords, cookies or tokens in repo code or skill files. Use env vars (`PROXY`, `<SITE>_PROXY`) or GitHub Secrets; redact session cookies/tokens in CI logs.
+- Generated accounts only; never use existing user credentials.
+- If the site is OAuth-only (Google/Microsoft), say so clearly and offer the browser-OAuth path or stop.
+- Before any call that can spend credits/money: test read-only endpoints first, then the cheapest/free path, and assert the returned cost/balance change.
+
+## Pipeline (always follow this order)
+
+1. **Map the target**
+   - Open homepage + signup/login pages
+   - Identify auth model: email+password API, form POST, SPA, OAuth-only, magic link
+   - Note domain, base API host, any CDN or Cloudflare
+
+2. **Capture the real signup request**
+   - Use browser tools with network capture while performing (or simulating) signup
+   - Record: method, full URL, request headers, request body, response status + body
+   - Extract captcha type (Turnstile / reCAPTCHA / hCaptcha / none) and sitekey
+   - Extract verification method (link in email, OTP code, none)
+
+3. **Temp email**
+   - Default: Emailnator-style client (generate + message-list + message body)
+   - Accept alternative providers if user specifies
+   - Prefer gmail-style aliases when the site accepts them
+
+4. **Captcha**
+   - Cloudflare Turnstile → **Camoufox** persistent browser solver (explicit render HTML via `page.route` under target origin, duplicate-render guard, poll token, checkbox click at `box.x+20, box.y+height/2`). Patchright/playwright were unreliable on some widgets.
+   - Solve **lazily**: only when the API answers `CAPTCHA_REQUIRED`; send token in the site's header (e.g. `x-captcha-response`) and retry.
+   - With a proxy, verify browser egress IP == HTTP client egress IP before signup.
+   - reCAPTCHA / hCaptcha → same browser approach or note 2captcha-style service if user has key
+   - Store sitekey as constant. See `references/cloudflare-turnstile-camoufox.md`.
+
+5. **Auth client**
+   - Build a thin client class with:
+     - `signup(email, password, captcha_token=None)` / `send_otp(email, captcha_token=None)`
+     - `signin(email, password)` or `signin_otp(email, otp)`
+     - `resend_verification` / `forgot_password` if captured
+   - Raise typed errors: CaptchaRequired, EmailNotConfirmed, RateLimited, ApiError
+   - better-auth OTP variant: `POST /api/auth/email-otp/send-verification-otp`, `POST /api/auth/sign-in/email-otp`, cookie `__Secure-better-auth.session_token`. See `references/better-auth-otp.md`.
+
+6. **Verification**
+   - Poll inbox with timeout
+   - Extract verify link (regex) or OTP code (keyword-near regex + HTML-stripped fallback)
+   - Hit link or submit code via captured endpoint
+   - Handle `INVALID_OTP`/`OTP_EXPIRED` (resend once), rejected temp-mail domain (new address, up to 5 tries), rate limits (`retryAfter`).
+
+7. **Persistence**
+   - Append `email:password` (or `email<TAB>cookie` for passwordless) to `accounts.txt`
+   - Append full JSON record to `accounts.jsonl`
+   - Include created_at, verified flag, raw signin response, balance/trial, proxy sid, errors
+
+8. **CLI + optional CI**
+   - argparse: `-n/--count`, `--delay`, `--proxy`, `--proxy-sid`, `--out`, `--headed`, `-v`
+   - Optional GitHub Actions workflow_dispatch for batch runs with proxy URL as repo secret
+   - Never hide failures with `|| true`; preserve exit codes and fail a final step; redact cookies in logs
+
+9. **Post-signup API client (if the user wants site features: generation, editing, data)**
+   - Reuse the saved session cookie with pure HTTP; no browser needed after signup.
+   - For TanStack Start apps: server functions `/_serverFn/<hash>`, Seroval JSON wire format, GET `?payload=`, POST `{"t":node,"f":127,"m":[]}`, response `{result,error,context}` with `$TSR/Error` plugin. Write a codec module + tests. See `references/tanstack-seroval-api.md`.
+   - Capture schemas/constraints from the JS bundle (fields, enums, prices, trial rules, max references); read-only calls first (credit table, trial, bogus status id), then free-trial live call, then paid call.
+   - Uploads are usually plain multipart `/api/...` endpoints; downloads may need Cookie + Referer and relative URLs.
+   - Surface server error codes as typed errors (`INSUFFICIENT_CREDITS`, `QUOTE_CHANGED`, ...).
+
+10. **Hosted API (Cloudflare Pages Functions) — only if the user asks**
+   - Port the modules to plain JS (`src/`), route with `functions/api/*.js`,
+     static `public/`, `_routes.json` including `/api/*`.
+   - Secrets for accounts/cookies (`NB3_ACCOUNTS` lines `email<TAB>cookie`),
+     KV for accounts created via API; never return cookies in responses.
+   - If signup needs Turnstile, call the remote solver from the Worker
+     (`TURNSTILE_SOLVER_URL` must be a hostname + allowed port like 8080).
+   - See `references/cloudflare-pages-functions-port.md`.
+
+11. **Tests + live verification**
+   - Unit tests for codec, payload construction, error mapping, multipart, polling (mock the HTTP layer; no network in tests).
+   - Live check: read-only → free trial → paid (assert creditsUsed/balance) → record real outputs and limitations.
+   - Report honestly what was live-tested vs only error-path tested (e.g. insufficient credits).
+
+## OpenCode free-gateway bridge (local Anthropic endpoint for Claude Code)
+
+`/opt/opencode-bridge/` is a Bun bridge on `127.0.0.1:5052` (systemd
+`opencode-bridge`) exposing Anthropic `/v1/messages` backed by OpenCode free
+models via `https://opencode.ai/inference/openai/v1` (`Bearer public`).
+Verified facts (full manual + evidence: `references/opencode-bridge.md`,
+`references/opencode-bridge-test-429.md`,
+`references/opencode-bridge-test-quota.md`):
+
+- **1M tokens:** UA `opencode/latest/3.0.0/cli` selects a cl100k-like lane;
+  `deepseek-v4.1-flash-free` true max is 1,048,576 tokens (bridge byte cap
+  8,000,000). Claude Code needs `CLAUDE_CODE_MAX_CONTEXT_TOKENS=2000000`,
+  `CLAUDE_CODE_AUTO_COMPACT_WINDOW=1900000`,
+  `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1`,
+  `CLAUDE_CODE_MAX_OUTPUT_TOKENS=32000`. Other UAs hit 200 KB cap / compaction
+  400 / 426.
+- **Shape gates:** real Bun TLS (run via `BUN_BE_BUN=1 /root/.opencode/bin/opencode`),
+  exact CLI session id (`ses_` + 12 hex from inverted `Date.now()*0x1000n+seq`
+  + 14 base62), `<env>`/`Working directory:` system block, `read`+`bash` tools
+  with neutral schemas, `stream:true`. Violations return 429
+  `FreeUsageLimitError` — identical to quota 429; check shape before blaming
+  quota.
+- **Attempt chain:** 7 fresh sticky exits + 1 rotating + 1 direct = 9
+  transports (`proxy_attempts=7`, `retries=10`, `network_fail_limit=3`);
+  body-scaled header timeout `min(180s, 8s + 2s/100KB)`; ignores Retry-After.
+  Strict same-model, echoes requested model; never switches models.
+- **Quota (verified 2026-12-22):** per exit IP **40 requests/window, shared
+  across all free models** (Retry-After ~3600–4494 s); no global/daily cap;
+  occasional transient service-wide 429 wall (~21.5 min observed Dec 21,
+  rotation cannot bypass it). Two 429 bodies: quota `FreeUsageLimitError` vs
+  overload `server_error`; bridge maps any 429 → 500 `api_error` +
+  `x-should-retry: true` (never `rate_limit_error` — avoids Claude Code
+  switch-model UI).
+- **Errors:** context overflow / local byte cap → 400 `invalid_request_error`
+  `prompt is too long: N tokens > M maximum` (triggers Claude Code
+  compaction); 403/network/5xx → 500 `api_error` + `x-should-retry: true`.
+- **Secrets:** `config.json` mode 600 holds auth token + proxy password; never
+  print/zip it; redact proxy password as `op-...REDACTED...`. Don't overwrite
+  `/root/.claude/settings.json`.
+- **Testing:** scripts `/root/tests/ip_burn.mjs`, `probe429.mjs`,
+  `quota_burn.mjs` (copies in `scripts/opencode_bridge_*.mjs`); throttle ≥1 s
+  for quota tests, log exit IP per request via ipify on the same sticky sid,
+  wait ~22 min after a 429 storm; restore any temporary test hook and verify
+  baseline.
+
+## Brownfield mode (adding features to an existing creator)
+
+When the user already has a working account creator and asks for "use the code
+we made" to do more on the site:
+- Work inside the existing repo; read its auth client, config, proxy layer and
+  test style first; reuse them instead of duplicating.
+- Add new modules (`<site>_images.py`, `seroval_codec.py`, ...) + CLI
+  subcommands + tests; keep `accounts.txt` contract (`email<TAB>cookie`).
+- For a device/shared-storage deliverable, copy the full module set + a
+  unified CLI (`nb3.py`-style) into the requested folder, seed `accounts/`,
+  verify with the system `python` (not only the venv), and write a README in
+  the user's language.
+- Commit and push to the repo when the user expects it; keep the skill's
+  `references/lessons-from-projects.md` updated with new findings.
+
+## Output layout (mirror this)
+
+```
+<site>_auto_accounts/
+├── <site>_auth.py          # reverse client + captcha solver
+├── <site>_auto_accounts.py # email + create loop + verify + save
+├── emailnator.py           # temp inbox client
+├── proxy_config.py         # sticky proxy + SOCKS5 bridge (if proxied)
+├── seroval_codec.py        # optional: post-signup API wire codec
+├── <site>_images.py        # optional: post-signup feature client + CLI
+├── tests/test_core.py      # unit tests (mocked HTTP)
+├── requirements.txt
+├── README.md
+└── .github/workflows/create-accounts.yml   # optional
+```
+
+For shared-storage / user-folder deliverables, also provide a unified CLI
+(e.g. `nb3.py`) that dispatches to account creation + feature commands and
+defaults `accounts/` and `outputs/` next to itself.
+
+## Decision tree
+
+| What you find | Action |
+|---------------|--------|
+| Clear JSON signup API + Turnstile | Full HTTP client + Camoufox FastTurnstileSolver (best case) |
+| better-auth passwordless email OTP | `/api/auth/email-otp/send-verification-otp` + `sign-in/email-otp`, cookie `__Secure-better-auth.session_token` |
+| `CAPTCHA_REQUIRED` only sometimes | Lazy solver fallback; log whether captcha was needed |
+| Form POST, no JSON | Still automate with urllib or browser form fill |
+| OAuth-only (Google/Microsoft) | Stop pure HTTP path. Offer browser OAuth automation or ask user for token strategy |
+| Magic link only | Temp email + poll + open link |
+| Heavy bot protection / fingerprint | Browser path required; document limitations |
+| Need sticky IP per account / Turnstile IP burned | ipfoxy `-sessid-<name>-ttl-30` or op.wtf `sid-<name>`; verify exit IP via ipify before signup (`references/proxy-and-bridge.md`) |
+| TanStack Start app (`/_serverFn/<hash>`, `x-tss-serialized`) | Seroval JSON codec + server fn client (`references/tanstack-seroval-api.md`) |
+| Signup needs Turnstile but API runs on Worker/CI (no browser) | remote Turnstile solver over HTTP: `POST /turnstile {url, sitekey}` + `X-API-Key` (`references/turnstile-remote-solver.md`) |
+| User wants the client as a hosted API on Cloudflare | port to Pages Functions (JS): seroval codec, fetch, secrets, KV (`references/cloudflare-pages-functions-port.md`) |
+| Email+password signup, then API key / provision step | `POST /api/account/ensure` before `POST /api/keys` (`references/post-signup-provisioning-and-keys.md`) |
+| No public register | Report and stop; do not invent |
+| Claude Code / Anthropic client on OpenCode free models (deepseek 1M, :5052) | Local Bun bridge `opencode-bridge`; UA `opencode/latest/3.0.0/cli`, 8 MB byte cap, 1,048,576 ctx (`references/opencode-bridge.md`) |
+| Upstream returns 429 `FreeUsageLimitError` | Check shape gate (session id/env/tools/stream) vs per-exit-IP quota (40 req/IP shared across free models) vs overload `server_error` 429; bridge rotates 7 sticky + rotating + direct, maps 429→500 `api_error` + `x-should-retry: true` (`references/opencode-bridge.md`) |
+| Claude Code exits locally with "Prompt is too long" near 1M | Set `CLAUDE_CODE_MAX_CONTEXT_TOKENS=2000000`, `CLAUDE_CODE_AUTO_COMPACT_WINDOW=1900000`, `CLAUDE_CODE_DISABLE_UNKNOWN_MODEL_WINDOW_ENFORCEMENT=1` (`references/opencode-bridge.md`) |
+
+## Required reference files
+
+- Read `references/architecture.md` for the canonical class shapes and constants.
+- Read `references/capture-checklist.md` before any network work.
+- Read `references/emailnator-mini.md` when wiring temp email.
+- Read `references/cloudflare-turnstile-camoufox.md` before writing a Turnstile solver.
+- Read `references/better-auth-otp.md` for passwordless OTP sites.
+- Read `references/opencode-bridge.md` for the complete local OpenCode free-gateway ↔ Anthropic bridge manual (topology, config, HTTP API, model/byte/token limits, translation, session ids, 9-transport rotation chain, error mapping, gateway UA lanes/shape gates, per-IP 40-request quota vs transient 429 walls, Claude Code setup/retry behavior, code map, operational checklist). Evidence appendices: `references/opencode-bridge-test-429.md` (Dec 21 429/rotation proof) and `references/opencode-bridge-test-quota.md` (Dec 22 per-IP vs global verdict).
+- Read `references/proxy-and-bridge.md` when the signup must run through a sticky proxy (includes live provider cheat-sheets: ipfoxy, op.wtf, aeon — URL shapes, sticky/geo usernames, burnt-IP rule, health probe; op.wtf section also feeds the opencode-bridge pool).
+- Read `references/tanstack-seroval-api.md` for post-signup / SPA server-function APIs.
+- Read `references/turnstile-remote-solver.md` when Turnstile must be solved by a remote browser service (VPS) or from a Cloudflare Worker.
+- Read `references/emailnator-full-client.md` for the full Emailnator client (domain/alias types, CAPTCHA/locked rows, CLI).
+- Read `references/post-signup-provisioning-and-keys.md` for email+password signup → confirm → login → ensure → API key → media API (protoface).
+- Read `references/cloudflare-pages-functions-port.md` for porting a Python creator/client to Cloudflare Pages Functions + deploying from Termux.
+- Read `references/lessons-from-projects.md` for pitfalls already solved on real sites.
+- Copy patterns from `assets/templates/` when generating new files (`turnstile_service.py` = ready FastAPI remote Turnstile service template).
+
+## Keeping this skill updated (required)
+
+This skill is a living document maintained by the assistant across sessions:
+
+- After every engagement, append new site patterns, endpoint formats, error
+  codes, pricing/trial rules, captcha/proxy findings and "what not to do
+  again" to `references/lessons-from-projects.md` (no secrets/cookies/tokens).
+- When a new reusable pattern emerges (new wire format, auth provider, captcha
+  variant, bundle-discovery trick), add or extend a `references/*.md` file and
+  link it from the "Required reference files" list above.
+- Update the decision tree if a new site type was encountered.
+- Keep `SKILL.md` short: details live in `references/`.
+
+## Delivery style
+
+- Write complete, runnable files. No placeholders like `YOUR_ENDPOINT_HERE` left in final code.
+- After capture, update constants (BASE_URL, SITEKEY, paths) to real values.
+- If capture is incomplete, deliver the skeleton with clear `# CAPTURE_NEEDED` markers and list exactly what is missing.
+- Add unit tests (mocked HTTP, codec roundtrips, payload builders, polling,
+  error mapping) and run them; live-test read-only and free paths before paid ones.
+- Speak the user's language (Arabic if they write Arabic).
+
+## Quick start when user gives only a URL
+
+1. Run capture checklist on the URL.
+2. Summarize auth model in 5–10 lines.
+3. Ask only the missing critical questions (OAuth vs email, proxy, count).
+4. Build the full package once answers land.
