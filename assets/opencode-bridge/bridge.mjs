@@ -219,21 +219,6 @@ function sessionFor(key) {
   }
   return s;
 }
-// Replace the cached SID for a conversation after a FreeUsageLimitError.
-// The gateway enforces a per-SID 10-request wall and locks the SID on that
-// 429, so retries must use a new SID (with a fresh sticky exit IP).
-function rotateSessionFor(key) {
-  const s = sessionID();
-  if (key) {
-    sessions.delete(key);
-    sessions.set(key, s);
-    if (sessions.size > SESSION_KEEP) {
-      const oldest = sessions.keys().next().value;
-      if (oldest !== undefined) sessions.delete(oldest);
-    }
-  }
-  return s;
-}
 
 // ---------------------------------------------------------------- logging
 // Per-attempt upstream telemetry (no credentials, headers or bodies are logged).
@@ -242,14 +227,6 @@ function attemptLog(idx, total, kind, status, ms, code = "") {
     appendFileSync(
       LOG_FILE,
       `${new Date().toISOString()} upstream-attempt ${idx}/${total} kind=${kind} status=${status} ms=${ms}${code ? " code=" + code : ""}\n`
-    );
-  } catch {}
-}
-function sidRotateLog(idx, total, kind, sid) {
-  try {
-    appendFileSync(
-      LOG_FILE,
-      `${new Date().toISOString()} sid-rotate attempt ${idx}/${total} kind=${kind} reason=FreeUsageLimitError new_sid=${sid}\n`
     );
   } catch {}
 }
@@ -611,7 +588,7 @@ async function attemptFetch(bodyStr, headers, proxyUrl, timeoutMs) {
 }
 
 // Strict model mode: always the requested model, rotated across fresh exit IPs.
-async function callUpstream(bodyStr, model, sessionId, sessionKey) {
+async function callUpstream(bodyStr, model, sessionId) {
   const transports = [];
   if (PROXY) {
     for (let i = 0; i < PROXY_ATTEMPTS; i++) transports.push({ kind: "sticky", url: freshStickyProxy() });
@@ -670,14 +647,6 @@ async function callUpstream(bodyStr, model, sessionId, sessionKey) {
     if (res.status === 429 || (res.status === 403 && /abuse|free tier|FreeTier/i.test(detail))) {
       // Quota is scoped to the exit IP: rotate to the next fresh sticky IP and
       // retry the SAME model. Never switch models.
-      // A FreeUsageLimitError 429 also locks the upstream session ID and marks
-      // the per-SID 10-request wall on opencode.ai (see
-      // /tmp/full-investigation.md), so rotate the pinned conversation SID too;
-      // the next attempt gets a fresh SID + fresh sticky exit IP.
-      if (res.status === 429 && /FreeUsageLimitError|free usage limit/i.test(detail)) {
-        sessionId = rotateSessionFor(sessionKey);
-        sidRotateLog(attempts, transports.length, t.kind, sessionId);
-      }
       if (t.kind === "direct") break;
       await sleep(50);
       continue;
@@ -830,12 +799,11 @@ Bun.serve({
         return promptTooLongError(estTokens, tokenLimit);
       }
 
-      const convKey = conversationKey(req, body);
-      const sessionId = sessionFor(convKey);
+      const sessionId = sessionFor(conversationKey(req, body));
 
       // Await the upstream headers before committing to an HTTP status so
       // quota exhaustion can be returned as a real 500 + x-should-retry.
-      const r = await callUpstream(bodyStr, requestedModel, sessionId, convKey);
+      const r = await callUpstream(bodyStr, requestedModel, sessionId);
 
       if (r.error) {
         const e = r.error;

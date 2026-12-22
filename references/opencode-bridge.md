@@ -40,7 +40,7 @@ Companion files:
 | Log | `/opt/opencode-bridge/bridge.log` (append-only; no secrets, headers or bodies) |
 | Config | `/opt/opencode-bridge/config.json` (chmod 600, 836 bytes; **never commit/zip/print**) |
 | Config template | `/opt/opencode-bridge/config.example.json` (placeholders) |
-| Source | `/opt/opencode-bridge/bridge.mjs` (1,048 lines, ~41 KB; SID-rotation fix 2026-12-22) |
+| Source | `/opt/opencode-bridge/bridge.mjs` (1,016 lines, ~39.7 KB) |
 | Snapshot | `/opt/opencode-bridge/bridge-files.zip` (~17.5 KB, sanitized, config.json excluded; packaged Dec 21 20:11, **predates** the 22:01 attempt-log regex fix and later FINDINGS edits — repackage before restoring from it) |
 | Bundled copies | `assets/opencode-bridge/` in this skill holds current sanitized copies of `bridge.mjs`, `run.sh`, `config.example.json`, `opencode-bridge.service`, `claude-env.example.sh`, `README.md`, `FINDINGS.md` (no `config.json`; see its `PROVENANCE.md`) |
 | Findings | `/opt/opencode-bridge/FINDINGS.md` (21 sections, updated 2026-12-22) |
@@ -600,36 +600,18 @@ Two **independent** count-based limits plus a lock rule:
   4.5 MB mid-window 200 at 21:44:11 was likely a different shape/session path
   (not re-measured). Caveat: exact Dec 21 session id not replayed; today's
   controlled replicates establish the mechanism.
-- **Bridge design consequence (before 2026-12-22 fix):** `callUpstream` tried
-  7 fresh sticky + 1 rotating + 1 direct = 9 transports, **all with the same
-  SID** (`upstreamHeaders(sid)`, line 507; SID from `sessionFor(conversationKey)`,
-  line 802). On request #11 every attempt reused the locked SID → 9×429, each
-  poisoning that attempt's exit IP; bridge returned 500 `api_error` +
-  `x-should-retry: true`; Claude Code retried 10× (11 client 500s, 99 upstream
-  429s, ~336–354 s) then exited 1.
-- **SID rotation fix implemented 2026-12-22 (`bridge.mjs`):**
-  `rotateSessionFor(key)` generates a fresh `sessionID()` and replaces the
-  conversation-key cache entry; `callUpstream(bodyStr, model, sessionId,
-  sessionKey)` calls it on HTTP 429 matching `/FreeUsageLimitError|free usage
-  limit/i`, logs `sid-rotate ... new_sid=...`, and continues to the next
-  transport with a fresh sticky exit IP. Subsequent requests in the same
-  conversation reuse the rotated SID. Everything else unchanged. Verified:
-  - Health active `deepseek-v4.1-flash-free`, proxy true; sanity `hi`
-    max_tokens=5 HTTP 200 (empty text from reasoning budget), max_tokens=64
-    returned `OK`.
-  - 20 sequential identical requests (same conversationKey, ~1 s gap):
-    20/20 client HTTP 200, no 500. Clean run: wall 429 on the 11th upstream
-    call on the pinned SID (client #10 after request #8 attempt-1 timeout),
-    `sid-rotate` + attempt 2/9 sticky 200; client #20 hit the 11th upstream
-    call on the rotated SID, rotated again, attempt 2/9 200.
-  - Claude Code 15-file E2E (`claude -p` exact prompt, Bash list + 15
-    sequential Read + DONE): exit 0 both runs, 17/17 client 200 each, 0
-    `api_retry` events, 0 visible "API Error 500"; bridge log has 1
-    `sid-rotate` + attempt 2/9 200 per run and no 500.
-- **Guidance:** treat `FreeUsageLimitError` as a lock on the SID and exit IP;
-  never retry the same SID on fresh IPs; do not trust Retry-After; avoid
-  polling a locked IP. If changing rotation further, track per-SID count and
-  per-IP count separately.
+- **Bridge design consequence:** `callUpstream` tries 7 fresh sticky + 1
+  rotating + 1 direct = 9 transports, **all with the same SID**
+  (`upstreamHeaders(sid)`, line 507; SID from `sessionFor(conversationKey)`,
+  line 802). On request #11 every attempt reuses the locked SID → 9×429, each
+  poisoning that attempt's exit IP; bridge returns 500 `api_error` +
+  `x-should-retry: true`; Claude Code retries 10× (11 client 500s, 99 upstream
+  429s, ~336–354 s) then exits 1.
+- **Fix direction:** rotate to a fresh valid upstream SID (with a fresh exit
+  IP) at least every 10 upstream requests / per request or per short turn,
+  track per-SID count and per-IP count separately, and treat
+  `FreeUsageLimitError` as a lock on the SID and the exit IP (never retry the
+  same SID on fresh IPs; do not trust Retry-After; avoid polling a locked IP).
 - **Fresh sticky proxy caveat:** op.wtf sticky-sid→exit-IP mapping is
   long-lived but not permanent: measured stable at 22m17s, 50m44s, 69m03s and
   93m36s after sid creation, then changed by the next probe at
@@ -748,7 +730,7 @@ Raw evidence: `/opt/opencode-bridge/FINDINGS.md`;
 
 ---
 
-## 16. Code map (`/opt/opencode-bridge/bridge.mjs`, 1,048 lines; +32 lines for SID-rotation fix 2026-12-22)
+## 16. Code map (`/opt/opencode-bridge/bridge.mjs`, 1,016 lines)
 
 | Lines | Section |
 |---|---|
@@ -772,13 +754,11 @@ Raw evidence: `/opt/opencode-bridge/FINDINGS.md`;
 | 1012–1016 | startup log line |
 
 Known quirks / non-features:
-- **Session-ID rotation (fixed 2026-12-22):** `sessionFor(conversationKey(req,
-  body))` still maps one conversation to one upstream SID, but `callUpstream`
-  now calls `rotateSessionFor(key)` on any 429 matching
-  `FreeUsageLimitError|free usage limit` — fresh `sessionID()`, cached for the
-  conversation, logged as `sid-rotate` — and continues the same request on the
-  next transport with a fresh sticky exit IP. The old pinning defect (all 9
-  attempts reusing the locked SID → 500 after #11) is gone.
+- **Session-ID pinning defect:** `sessionFor(conversationKey(req, body))` pins
+  one upstream SID per conversation across all 9 attempt transports (only exit
+  IPs rotate). After 10 upstream requests on that SID the gateway's per-SID
+  quota walls #11 on every fresh IP, and each 429 locks that exit IP too.
+  Fix: rotate SID (with fresh IP) at least every 10 upstream requests.
 - `default_cooldown_ms` and `parseRetryAfter` are unused (no model cooldown, no
   Retry-After honoring; Retry-After 3600–4500 is randomized/advisory anyway).
 - `/health` is unauthenticated; `/health` omits `user_agent` — read it from

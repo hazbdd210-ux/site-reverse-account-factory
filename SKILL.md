@@ -138,19 +138,14 @@ Verified facts (full manual + evidence: `references/opencode-bridge.md`,
   shared across all free models**; no global/ASN/rate limit observed. A
   `FreeUsageLimitError` 429 locks **both** the session ID and exit IP for
   >93.6 min quiet; Retry-After 3600–4500 is randomized/advisory, NOT recovery
-  time. Overload `server_error` 429 (ra ~7–11) does not lock. Before the
-  2026-12-22 fix the bridge pinned one SID per conversation
-  (`sessionFor(conversationKey)`) and rotated only fresh IPs across 9
-  transports, so after request #11 all 9 attempts reused the locked SID and
-  each 429 poisoned another IP; all-9 429 → 500 `api_error` +
-  `x-should-retry: true`; Claude Code silently retried 10× (11×500, 99
-  upstream 429s, ~336–354 s) then exited 1 with generic `API Error: 500`.
-  **Fixed 2026-12-22:** `callUpstream` now calls `rotateSessionFor(key)` on
-  any 429 matching `FreeUsageLimitError|free usage limit` — it generates a
-  new `sessionID()`, replaces the conversation-key cache entry (so later
-  requests use it), logs `sid-rotate`, and continues to the next transport
-  with a fresh sticky exit IP. Verified: 20/20 sequential HTTP 200 (no 500),
-  CC 15-file E2E exit 0 with no visible 500/429. See
+  time. Overload `server_error` 429 (ra ~7–11) does not lock. The bridge pins
+  one SID per conversation (`sessionFor(conversationKey)`) and rotates only
+  fresh IPs across 9 transports, so after request #11 all 9 attempts reuse the
+  locked SID and each 429 poisons another IP; all-9 429 → 500 `api_error` +
+  `x-should-retry: true`; Claude Code silently retries 10× (11×500, 99
+  upstream 429s, ~336–354 s) then exits 1 with generic `API Error: 500`.
+  Fix: rotate SID + IP at least every 10 upstream requests and treat
+  `FreeUsageLimitError` as a SID+IP lock. See
   `references/opencode-bridge-full-investigation-2026-12-22.md`.
 - **Errors:** context overflow / local byte cap → 400 `invalid_request_error`
   `prompt is too long: N tokens > M maximum` (triggers Claude Code
