@@ -13,10 +13,14 @@ proxy password; docs/logs/reports must redact the proxy password as
 `http://res-any-sid-<ID>:op-...REDACTED...@proxy.op.wtf:58996`.
 
 Companion files:
-- `/opt/opencode-bridge/FINDINGS.md` — raw measurement log and corrections
-- `/opt/opencode-bridge/README.md` — short setup + behavior summary
+- `assets/opencode-bridge/` — bundled exact copies of `bridge.mjs`, `run.sh`,
+  `config.example.json`, `opencode-bridge.service`, `claude-env.example.sh`,
+  `README.md`, and `FINDINGS.md` (see its `PROVENANCE.md`; no `config.json`)
+- `scripts/opencode_bridge_*.mjs` — quota/429 test scripts
 - `references/opencode-bridge-test-429.md` — full 429/rotation test report
 - `references/opencode-bridge-test-quota.md` — full per-IP vs global verdict report
+- `/opt/opencode-bridge/FINDINGS.md` (live copy) — raw measurement log and corrections
+- `/opt/opencode-bridge/README.md` (live copy) — short setup + behavior summary
 - `/tmp/1m-hunt-results.md` — full 1M-token avenue tables (ephemeral)
 - Provider proxy cheat-sheets: `references/proxy-and-bridge.md`
 
@@ -37,6 +41,7 @@ Companion files:
 | Config template | `/opt/opencode-bridge/config.example.json` (placeholders) |
 | Source | `/opt/opencode-bridge/bridge.mjs` (1,016 lines, ~39.7 KB) |
 | Snapshot | `/opt/opencode-bridge/bridge-files.zip` (~17.5 KB, sanitized, config.json excluded; packaged Dec 21 20:11, **predates** the 22:01 attempt-log regex fix and later FINDINGS edits — repackage before restoring from it) |
+| Bundled copies | `assets/opencode-bridge/` in this skill holds current sanitized copies of `bridge.mjs`, `run.sh`, `config.example.json`, `opencode-bridge.service`, `claude-env.example.sh`, `README.md`, `FINDINGS.md` (no `config.json`; see its `PROVENANCE.md`) |
 | Findings | `/opt/opencode-bridge/FINDINGS.md` (21 sections, updated 2026-12-22) |
 | Docs | `/opt/opencode-bridge/README.md` |
 

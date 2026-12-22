@@ -107,7 +107,8 @@ Turn any target site into a working auto-account creator. Output is production-r
 models via `https://opencode.ai/inference/openai/v1` (`Bearer public`).
 Verified facts (full manual + evidence: `references/opencode-bridge.md`,
 `references/opencode-bridge-test-429.md`,
-`references/opencode-bridge-test-quota.md`):
+`references/opencode-bridge-test-quota.md`; sanitized source/ops bundle:
+`assets/opencode-bridge/`):
 
 - **1M tokens:** UA `opencode/latest/3.0.0/cli` selects a cl100k-like lane;
   `deepseek-v4.1-flash-free` true max is 1,048,576 tokens (bridge byte cap

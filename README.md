@@ -13,7 +13,8 @@ bridge for Claude Code with `deepseek-v4.1-flash-free`, 1M-token lane).
 - [`references/opencode-bridge-test-quota.md`](references/opencode-bridge-test-quota.md) — per-IP vs global quota verdict report
 - [`references/`](references/) — other site-reverse references (captcha, temp mail, proxies, hosting)
 - [`scripts/`](scripts/) — helper scripts (including `opencode_bridge_*.mjs` test tools)
-- [`assets/`](assets/) — templates
+- [`assets/opencode-bridge/`](assets/opencode-bridge/) — bundled bridge source + ops files (`bridge.mjs`, `run.sh`, `config.example.json`, systemd unit, Claude Code env template, `README.md`, `FINDINGS.md`) — sanitized, no `config.json`
+- [`assets/`](assets/) — signup/CAPTCHA templates
 
 ## Secrets
 
