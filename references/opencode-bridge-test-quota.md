@@ -1,3 +1,12 @@
+> **SUPERSEDED IN PART (2026-12-22 later full investigation):** the per-IP
+> quota of exactly 40 requests/window shared across free models is CONFIRMED
+> (two more burns: `31.220.145.39` and `206.172.248.9`), but the claims "not per
+> session id" and that Retry-After ~3600–4500 predicts recovery are WRONG. A
+> separate **per upstream session ID quota of 10 requests** causes the #11 wall
+> (`FreeUsageLimitError`), and a quota 429 locks both the session ID and exit
+> IP; locks persisted >93.6 min quiet. See
+> `opencode-bridge-full-investigation-2026-12-22.md`.
+
 > Archived evidence report for `opencode-bridge.md` (copied from `/tmp/unlimited-verdict.md`).
 > No secrets (auth token/proxy password) are present.
 

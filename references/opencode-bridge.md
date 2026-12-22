@@ -18,7 +18,8 @@ Companion files:
   `README.md`, and `FINDINGS.md` (see its `PROVENANCE.md`; no `config.json`)
 - `scripts/opencode_bridge_*.mjs` — quota/429 test scripts
 - `references/opencode-bridge-test-429.md` — full 429/rotation test report
-- `references/opencode-bridge-test-quota.md` — full per-IP vs global verdict report
+- `references/opencode-bridge-test-quota.md` — Dec 22 per-IP vs global verdict report (per-IP 40 confirmed; claims "not per session id" superseded)
+- `references/opencode-bridge-full-investigation-2026-12-22.md` — 10-phase empirical investigation: per-SID 10-request #11 wall, IP+SID double lock, recovery lower bound, rate/ASN/SID/model/direct tests, CC behavior
 - `/opt/opencode-bridge/FINDINGS.md` (live copy) — raw measurement log and corrections
 - `/opt/opencode-bridge/README.md` (live copy) — short setup + behavior summary
 - `/tmp/1m-hunt-results.md` — full 1M-token avenue tables (ephemeral)
@@ -720,7 +721,7 @@ Raw evidence: `/opt/opencode-bridge/FINDINGS.md`;
 
 | Lines | Section |
 |---|---|
-| 1–49 | Header comment (design notes; quota comment partly historical — see §13 for verified shared-per-IP semantics) |
+| 1–49 | Header comment (design notes; quota comments are historical/stale — §13 has the verified per-SID-10 + per-IP-40 semantics) |
 | 50–133 | Config load, constants, `OUTPUT_CAP`/`CONTEXT_LIMIT`/`BYTE_CAP`, `outputCapFor`, `byteCapFor`, `contextLimitFor`, `effectiveTokenLimit` |
 | 135–162 | `B62`, `sessionID()` (exact CLI algorithm) |
 | 164–175 | `freshStickyProxy()` |
@@ -740,8 +741,13 @@ Raw evidence: `/opt/opencode-bridge/FINDINGS.md`;
 | 1012–1016 | startup log line |
 
 Known quirks / non-features:
+- **Session-ID pinning defect:** `sessionFor(conversationKey(req, body))` pins
+  one upstream SID per conversation across all 9 attempt transports (only exit
+  IPs rotate). After 10 upstream requests on that SID the gateway's per-SID
+  quota walls #11 on every fresh IP, and each 429 locks that exit IP too.
+  Fix: rotate SID (with fresh IP) at least every 10 upstream requests.
 - `default_cooldown_ms` and `parseRetryAfter` are unused (no model cooldown, no
-  Retry-After honoring).
+  Retry-After honoring; Retry-After 3600–4500 is randomized/advisory anyway).
 - `/health` is unauthenticated; `/health` omits `user_agent` — read it from
   config or check `bridge.log` behavior; trust config value.
 - `count_tokens` is a byte heuristic (`len/5.3`), not a tokenizer.
@@ -775,9 +781,19 @@ Known quirks / non-features:
 - **2026-12-22 05:39–06:26 UTC:** direct-to-upstream tests prove **per exit IP
   exactly 40 requests/window, shared across free models**, retry-after
   3602–4494 s, no global/daily cap (160 fresh-IP deepseek requests, 0 quota
-  429); Dec 21 wall classified as transient service-wide wall (same-day
-  recovery, rotation cannot bypass). Two 429 bodies distinguished (quota vs
+  429); Dec 21 wall was then classified as transient service-wide (that
+  classification is superseded below). Two 429 bodies distinguished (quota vs
   overload). Full report `references/opencode-bridge-test-quota.md`.
+- **2026-12-22 07:32–~10:25 UTC full investigation (supersedes "not per
+  session id" and recovery assumptions):** controlled replicates prove the
+  #11 wall is an upstream **per-session-ID quota of 10 upstream requests**;
+  `FreeUsageLimitError` locks both SID and exit IP; per-IP 40 shared across
+  models confirmed on 2 more IPs; no global/ASN/rate limit; Retry-After
+  3600–4500 is randomized and not recovery (still 429 after 69m, 93.6m quiet;
+  direct IP 19/19 429 after >95m quiet); overload 429 counts toward the SID's
+  10 requests but does not lock; bridge pins one SID per conversation and
+  rotates only IPs, causing all-9 429 → 500 → CC 11×500/99 upstream 429s/exit
+  1. Report `references/opencode-bridge-full-investigation-2026-12-22.md`.
 
 ---
 
@@ -794,8 +810,11 @@ Before using / changing the bridge:
    send one small baseline request (expect log
    `upstream-attempt 1/9 kind=sticky status=200` → `status=200 ... attempts=1`).
 4. If quota 429 appears on attempt 1, check session-id shape/tools/env before
-   concluding quota; if it appears on all 9 transports (`status=500
-   attempts=9`), wait ~20–25 min (wall) or rotate sids (per-IP) depending on
-   evidence.
+   concluding quota. If it appears on all 9 transports (`status=500
+   attempts=9`), the conversation SID has hit the per-SID 10-request quota
+   (or the IP is locked); rotation of IP alone cannot clear it because the
+   bridge reuses the SID on every attempt. A **fresh SID + fresh exit IP**
+   returns 200 immediately; the old SID/IP locks persist >93.6 min quiet
+   (Retry-After 3600–4500 is unreliable). Do not poll a locked IP/SID.
 5. Keep a copy of anything discovered in
    `references/lessons-from-projects.md` and update this manual.
