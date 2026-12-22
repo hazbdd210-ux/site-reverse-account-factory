@@ -605,6 +605,18 @@ direct-exit 429):
   `prompt is too long: 2250212 tokens > 1048576 maximum`; 6.2 MB realistic
   English → upstream 400 mapped to `prompt is too long: 1551451 tokens >
   1048576 maximum`; 4.5 MB → 200 (input 1,000,138) after neterr rotation.
+- **Sequential tool-loop protocol (2026-12-22):** if a `claude -p` prompt tells
+  the model to print text after each Read, DeepSeek often returns a text-only
+  turn after file-1 and the session ends. Requiring "response 1..N must contain
+  ONLY the single Read tool call; no text until done" yields correct
+  one-Read-per-turn loops. In a 60-file run the model made 10 sequential Read
+  calls (10×200 attempt-1 sticky) then request #11 hit an all-9-transports
+  `FreeUsageLimitError` wall → bridge 500; Claude Code retried silently 10×
+  over 383 s, showed the generic `API Error: 500`, exited 1. No 429→rotation→200
+  (fresh sticky exit per attempt means normal session traffic does not build a
+  40-request per-exit bucket; rotation needs a pinned exhausted sid). Report:
+  `/tmp/claude-crossing-verdict.md`, details in
+  `references/opencode-bridge-test-429.md`.
 
 ---
 
