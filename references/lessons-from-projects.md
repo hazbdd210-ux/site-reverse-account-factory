@@ -643,5 +643,9 @@ Note: the balance endpoint returns signupHold and modelTrial per account; check
   the account flips to `free_unavailable: true, used_pct: 100`. From VPS/other proxy IPs it reports
   free_unavailable immediately → the free allowance is tied to network/account reputation (shared
   residential proxies usually fail). Hammering 429s escalates Retry-After (observed 3417 s).
+- Signup IP quality varies per sessid: one demo run failed with the page error (not supported /
+  too many sign-ups) and succeeded after retrying with a fresh `{sid}` — always retry with a new
+  sticky sid. `th_api.py` stops on `free_tier_limit_reached` and only retries `rate_limit_exceeded`
+  when `Retry-After` is small.
 - Deliverables: `~/tokenharbor-auto-accounts/{tokenharbor_auto.py, th_api.py, accounts.jsonl}`,
   docs `~/docs/05-tokenharbor.md`; 7 accounts + keys in `~/.env` (`TOKENHARBOR_ACCOUNT_N_*`).
