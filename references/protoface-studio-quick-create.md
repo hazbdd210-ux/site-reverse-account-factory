@@ -237,7 +237,12 @@ B=https://protoface-api.pages.dev; python3 -c 'import base64,json,sys;print(json
   filename; re-logins from the task's stored email/password if the cached cookies are stale.
 - KV layout (namespace `PF_TASKS`, TTL 7d unless noted): `pfstask:<task_id>` (task + email/password/
   cookies/fields; stripped by `pub()` in responses), `pfsess:<email>` (session cookies, 12h),
-  `pfacct:<email>` (created accounts, 7d). Legacy API-key routes remain: `POST /api/protoface/account`,
+  `pfacct:<email>` (created accounts: `{email, password, api_key, api_key_id, org_id, user_id,
+  verified, created_at}`, 7d). **Recovering accounts created by the Worker:** list keys with
+  `wrangler kv key list --namespace-id=<id> --remote`, then
+  `wrangler kv key get 'pfacct:<email>' --namespace-id=<id> --remote` (run under a pseudo-TTY on
+  Termux: `script -q -e -c "..." /dev/null`, env `CLOUDFLARE_API_TOKEN` unset). Check live credits
+  with `GET /api/studio/balance?email=&password=`. Legacy API-key routes remain: `POST /api/protoface/account`,
   `POST|GET /api/protoface/tasks`, `GET /api/protoface/quota`; unknown paths hit `[[catchall]]`
   which lists endpoints; docs at `/docs.html` (redirects to `/docs`).
 
