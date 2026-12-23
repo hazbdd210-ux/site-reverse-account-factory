@@ -55,6 +55,13 @@ python emailnator.py wait EMAIL --contains protoface --extract-code
   `[DOT_GMAIL, DOMAIN]`); after signup `msg = mail.wait_for_message(email,
   contains="protoface", skip_existing=True)`; `d = mail.get_message(msg.id)`;
   `code = d.codes[0] or extract_code(d.subject + d.text)`.
+  **2026-12-23 hardening (Worker flow):** snapshot the inbox message ids BEFORE
+  `register` and ignore them afterwards (dot-gmail/domain inboxes can hold older
+  protoface mails with stale codes), collect every 6-digit candidate from the new
+  protoface mail(s) (keyword-adjacent first, then all), and try `POST
+  /api/auth/confirm` with each until it returns confirmed — otherwise you get
+  `confirm failed: That confirmation code is incorrect.` (The verification body
+  can contain other 6-digit numbers.)
 - `protoface_pipeline.py`: if no `--email`, generate via Emailnator, then wait
   for `contains="protoface"` and read the code from `d.codes`.
 - Verification mail example: subject `Verify your Protoface email`, from

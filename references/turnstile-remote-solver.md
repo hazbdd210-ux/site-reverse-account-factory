@@ -20,11 +20,21 @@ separate cheap VPS.
 - `GET /health` → `{"ok": true, "warm": true, "pool": 2}` (warm = browsers pre-launched).
 
 Ready-to-use service: `assets/templates/turnstile_service.py` (FastAPI + sync Camoufox
-+ explicit-render + `/health`, env `TS_API_KEY` / `TS_PROXY` / `TS_PORT`).
++ explicit-render + `/health` + `/http_post`, env `TS_API_KEY` / `TS_PROXY` / `TS_PORT` /
+`TS_POOL` / `TS_FORWARD_HOSTS`).
 
-FastAPI skeleton: `ts_service.py` with a module-level `CloudflareSolver(...)`
-created on startup (`pool_size=N`, `headless=False`, `proxy=TS_PROXY`), plus an
-async endpoint. Pydantic body `class Req(BaseModel): url: str; sitekey: str | None = None`.
+The real service contract (the template implements all of it):
+- Pydantic body `class Req(BaseModel): url: str; sitekey: str | None = None; action: str | None = None`.
+- Startup builds `CloudflareSolver(challenge_type="turnstile", headless=False, proxy=PROXY,
+  pool_size=POOL, sleep_time=1, timeout=90)` and **must call `await solver._ensure_pool()`**
+  (the solver only starts its pool in `__aenter__`; without it every generic solve raises
+  `BrowserPool is not started; use 'async with BrowserPool(...)'`). If `main.py` is yours,
+  add `canvas_noise=False` in `_browser_kwargs` too (LeakWarning bot tell).
+- Explicit mode runs the sync Camoufox solver in a thread (`asyncio.to_thread`), tries 2 times,
+  and passes `action` into the HTML template.
+- `TS_PROXY` should be a SOCKS5 URL with an ipfoxy-style `-sid-<name>` username; the service
+  generates a fresh `-sid-<hex>` per solve (new exit IP), fetches the exit IP via ipify for
+  `geoip=<ip>` and sets `canvas_noise=False`.
 
 ## When the generic flow cannot work
 
@@ -47,11 +57,18 @@ HTML_TEMPLATE = """<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
 <script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer></script>
 </head><body><div id="cf-widget"></div><script>
 window.turnstileToken = null; window.turnstileError = null; window.turnstileRendered = false;
-window.onTurnstileSuccess = function(t){ window.turnstileToken = t; };
+window.onTurnstileSuccess = function(t){
+  window.turnstileToken = t;
+  var inp = document.querySelector('[name=cf-turnstile-response]');
+  if (!inp) { inp = document.createElement('input'); inp.type = 'hidden';
+              inp.name = 'cf-turnstile-response'; document.body.appendChild(inp); }
+  inp.value = t;                       // DOM is shared across worlds -> readable from page.evaluate
+};
 function renderTurnstile(){
   if (window.turnstile && !window.turnstileRendered){
     window.turnstileRendered = true;
     try { window.turnstile.render('#cf-widget', {sitekey: 'SITEKEY_PLACEHOLDER',
+      ACTION_LINE                     // replaced with: action: "signup",   (match the real page!)
       callback: window.onTurnstileSuccess,
       'error-callback': function(c){ window.turnstileError = String(c||'unknown'); },
       'expired-callback': function(){ window.turnstileToken = null; },
@@ -61,10 +78,14 @@ function renderTurnstile(){
 }
 window.addEventListener('load', renderTurnstile); setTimeout(renderTurnstile, 800);
 </script></body></html>"""
+# html = HTML_TEMPLATE.replace("SITEKEY_PLACEHOLDER", sitekey)
+# html = html.replace("ACTION_LINE", ('action: %s,' % json.dumps(action)) if action else "")
 ```
 
-Loop: poll `window.turnstileToken` every 0.6s up to 60 attempts; every 3rd
-attempt (max 3 clicks) click the challenge checkbox inside the
+Loop: read the DOM input (NOT `window.turnstileToken` — isolated world!) every 0.6s
+up to 60 attempts:
+`page.evaluate("() => document.querySelector('input[name=cf-turnstile-response]')?.value || ''")`;
+every 3rd attempt (max 3 clicks) click the challenge checkbox inside the
 `challenges.cloudflare.com` iframe:
 
 ```python
@@ -166,7 +187,7 @@ After=network-online.target
 
 [Service]
 EnvironmentFile=-/root/ts.env            # TS_API_KEY=...
-Environment=TS_PROXY=http://user:pass@gate-sg.ipfoxy.io:58688
+Environment=TS_PROXY=socks5h://customer-...-sid-tsbase-ttl-30:<pass>@gate-sg.ipfoxy.io:58688
 Environment=TS_PORT=8080
 WorkingDirectory=/opt/ts
 ExecStart=/usr/bin/xvfb-run -a /opt/ts-venv/bin/python -m uvicorn ts_service:app --host 0.0.0.0 --port 8080
@@ -178,8 +199,10 @@ WantedBy=multi-user.target
 ```
 
 Install: `pip install fastapi uvicorn pydantic camoufox[geoip]` (venv `/opt/ts-venv`).
-Smoke: `curl -s -X POST http://<vps>:8080/turnstile -H 'content-type: application/json' -H 'X-API-Key: <key>' -d '{"url":"https://target.tld/","sitekey":"0x..."}'`
-Expect `ok:true` with a ~500-800 char token in 12-20s.
+Smoke: `curl -s -X POST http://<vps>:8080/turnstile -H 'content-type: application/json' -H 'X-API-Key: <key>' -d '{"url":"https://target.tld/signup","sitekey":"0x...","action":"signup"}'`
+Expect `ok:true` with a ~500-800 char token in 12-20s. If the site's widget has no explicit action,
+omit `action` (or send `""`). Health: `curl http://<vps>:8080/health` → `{"ok":true,"warm":true}`.
+When the token is rejected though `ok:true`, check the widget `action` first (see below).
 
 ## Explicit render must match the widget's `action` (+ options) — protoface 2026-12-23
 

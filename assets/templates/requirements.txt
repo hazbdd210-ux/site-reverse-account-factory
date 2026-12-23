@@ -1,1 +1,5 @@
-patchright>=1.0.0
+patchright>=1.0.0          # optional legacy browser backend
+camoufox[geoip]>=0.4       # Camoufox: explicit-render Turnstile solver + turnstile_service.py
+fastapi>=0.110             # turnstile_service.py
+uvicorn>=0.29              # turnstile_service.py
+pydantic>=2.0              # turnstile_service.py

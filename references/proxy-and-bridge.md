@@ -45,14 +45,19 @@ non-sticky HTTP proxy, skip the bridge: Playwright takes
 credentials in the `server` URL (Playwright rejects it) — and urllib takes
 `http://user-sid-<id>:pass@host:port`.
 
-## IP consistency check
+## IP consistency check (diagnostic, site-dependent)
 
-When a captcha token is bound to the browser's IP/session, verify browser and
-urllib egress match before spending a signup attempt:
+Compare browser and urllib egress when debugging a burnt proxy:
 - urllib: `GET https://api.ipify.org?format=json` (or trace endpoint through
   the same opener) → `parse_trace_ip`
 - browser: open the same URL in a new page in the Camoufox context and compare
-- mismatch → abort that account attempt (fresh sticky session next time)
+- mismatch → likely a burnt proxy / different exit; a fresh sticky session is the fix.
+
+**Not a universal rule (2026-12-23):** Turnstile tokens are not IP-bound —
+nanobanana3ai and protoface accepted tokens solved on a different exit IP than
+the signup request (siteverify does not check client IP). Aborting on mismatch
+would break the Cloudflare-Worker → VPS-solver → site chain (Workers cannot use
+a proxy). Test cross-IP portability per site early.
 
 ## Emailnator through a proxy
 
@@ -83,11 +88,24 @@ The username/password come from the user each time (env `PROXY`, `NANO_PROXY`,
   `sessid` (fresh IP) instead of retrying.
 - Budget is small for trials (e.g. 0.19 GB / 15 days): generate + polling
   and solver traffic eat it; image downloads are hundreds of KB each.
-- Used as the `TS_PROXY` of the solver VPS (sticky `sid-ts5052-ttl-30`), and
-  for protoface signup when the VPS IP got "Too many signup attempts".
-- curl smoke test: `curl -x http://customer-...-sessid-x-ttl-30:<pass>@gate-sg.ipfoxy.io:58688 https://api.ipify.org`.
+- **Current solver proxy (2026-12-23):** `TS_PROXY=socks5h://customer-...-sid-tsbase-ttl-30:<pass>@gate-sg.ipfoxy.io:58688`
+  on the VPS :8080 service. `-sid-<name>` works over SOCKS5 too and rotates the exit IP per
+  name (tested: two `-sid-` values → different ipify IPs). `_fresh_proxy()` in the service
+  splits on `-sid-` and appends `-sid-<random hex>` per solve (the `-ttl-30` suffix is
+  optional — solves worked without it). The same service exposes `/http_post` so a
+  Cloudflare Worker can send the signup `register` POST through a fresh ipfoxy exit IP
+  (Workers hit "Too many signup attempts" after ~2 accounts on their shared egress).
+- curl smoke test: `curl -x socks5h://customer-...-sid-x-ttl-30:<pass>@gate-sg.ipfoxy.io:58688 https://api.ipify.org`
+  (or `http://...-sessid-x-ttl-30:...` over HTTP — both work; the solver expects `-sid-`).
 
 ### op.wtf (residential, proxy.op.wtf:58996)
+
+> **Outage 2026-12-23:** op.wtf timed out on `api.ipify.org` (15s, empty) and on
+> `challenges.cloudflare.com` (20s) from the VPS → every solver explicit solve hung 150s+
+> with no token and the generic solve timed out. The measurements below are historical;
+> **health-check before use** (`curl -s -m 12 -x <proxy> https://api.ipify.org`) and switch
+> the solver to ipfoxy SOCKS5 if it fails. The opencode-bridge config also still points at
+> op.wtf — check its exit before blaming quota/429.
 
 - Rotating: `http://res-any:<pass>@proxy.op.wtf:58996`
 - Sticky: `http://res-any-sid-<id>:<pass>@proxy.op.wtf:58996`

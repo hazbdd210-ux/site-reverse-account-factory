@@ -19,12 +19,16 @@ Run:  TS_API_KEY=... TS_PROXY=http://user:pass@host:port xvfb-run -a python ts_s
       (or: xvfb-run -a python -m uvicorn ts_service:app --host 0.0.0.0 --port 8080)
 
 Env:
-  TS_API_KEY  required key (X-API-Key header)
-  TS_PROXY    optional proxy URL (http://user:pass@host:port) - split into
-              server/username/password for Camoufox/Playwright
-  TS_PORT     listen port (default 8080 - use an allowed Workers port if the
-              caller is a Cloudflare Worker: 80, 443, 8080, 8443)
-  TS_POOL     generic-solver browser pool size (default 2)
+  TS_API_KEY        required key (X-API-Key header)
+  TS_PROXY          proxy URL, prefer SOCKS5 with a `-sid-<name>` username, e.g.
+                    socks5h://customer-...-sid-tsbase-ttl-30:<pass>@gate-sg.ipfoxy.io:58688
+                    (http:// works too, but SOCKS5 avoids Camoufox LeakWarnings).
+                    A fresh `-sid-<random hex>` is generated per solve -> new exit IP.
+                    Verified 2026-12-23: ipfoxy SOCKS5 on gate-sg.ipfoxy.io:58688.
+  TS_PORT           listen port (default 8080 - use an allowed Workers port if the
+                    caller is a Cloudflare Worker: 80, 443, 8080, 8443)
+  TS_POOL           generic-solver browser pool size (default 2)
+  TS_FORWARD_HOSTS  comma list of hosts allowed for /http_post (default app.protoface.com)
 """
 import os
 import random
@@ -49,14 +53,21 @@ _attempts_by_ip = {}
 
 def _fresh_proxy_and_ip():
     """Playwright proxy dict over SOCKS5 with a FRESH -sid- (new exit IP per solve)
-    + the exit IP (fetched via ipify through the same proxy) for Camoufox geoip."""
+    + the exit IP (fetched via ipify through the same proxy) for Camoufox geoip.
+
+    Accepts both ipfoxy username forms: `...-sid-<name>-ttl-30` (preferred, works
+    over SOCKS5) and `...-sessid-<name>-ttl-30`; the old sticky part is replaced by
+    `-sid-<random hex>` on every call so each solve gets a new exit IP."""
     if not PROXY:
         return None, None
     p = urlparse(PROXY)
     user = unquote(p.username or "")
     pwd = unquote(p.password or "")
-    if "-sid-" in user:
-        user = user.split("-sid-")[0] + "-sid-" + secrets.token_hex(4)
+    for marker in ("-sid-", "-sessid-"):
+        if marker in user:
+            user = user.split(marker)[0]
+            break
+    user = user + "-sid-" + secrets.token_hex(4)
     port = p.port or 1080
     pw = {"server": f"socks5://{p.hostname}:{port}", "username": user, "password": pwd}
     ip = None

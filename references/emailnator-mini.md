@@ -39,8 +39,11 @@ Prefer code near keywords (code|otp|pin|verify|confirm|كود|رمز).
   polling next interval instead of aborting the account.
 - **Rejected domains**: if signup answers `DISPOSABLE_EMAIL`, `INVALID_EMAIL`,
   `Invalid email` or `not accepted`, generate a fresh address (up to 5 tries)
-  and retry the OTP request. Default `ids=[1]` (domain addresses) — Gmail
-  alias types (`2`, `3`) are rejected by some sites.
+  and retry the OTP request. Type `2` (plusGmail, `+tag`) is rejected by sites
+  that ban plus tags (protoface: "Please use an email address without a plus
+  tag"). DotGmail (`3`) is NOT universally rejected — protoface accepts
+  `[DOT_GMAIL, DOMAIN]` (`[3,1]`, the protoface client default). Start with
+  `[3,1]` and fall back to `[1]` (domain) when a site rejects the address.
 - **Duplicate message / resend**: keep message ids you've already consumed so
   a resend doesn't re-read the old OTP; if the site says `OTP_EXPIRED` /
   `INVALID_OTP`, resend once and wait for a new message id.

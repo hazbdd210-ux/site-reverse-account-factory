@@ -7,14 +7,28 @@ the site offers API-key access to media models after signup.
 
 1. `GET /api/auth/signup-config` → `{"enabled":true,"siteKey":"0x..."}`
 2. `POST /api/auth/register` JSON
-   `{"email","password","legalAccepted":true,"turnstileToken":"<token>"}`
-   - no/invalid token → HTTP 400 `{"error":"Please complete the signup
-     verification and try again.","code":"challenge_failed"}`
+   `{"email","password","legalAccepted":true,"displayedTermsVersion":"2026-12-04","eventId":"<uuid>","turnstileToken":"<token>"}`
+   (the last two fields were added to the real signup page in Dec 2026 — read them
+   from the signup bundle; missing fields may not always fail but match the page)
+   - Turnstile: explicit render with the widget's `action:"signup"` (bundle
+     `turnstile.render(el,{sitekey, action:"signup"})`). A token solved without
+     the action → HTTP 400 `{"error":"Please complete the signup
+     verification and try again.","code":"challenge_failed"}`. The generic
+     page-based solver times out on this page (token kept in React state).
+     Solver request: `{"url":".../signup","sitekey":"0x4AAAAAAEOWhL3JrAJGdgpI","action":"signup"}`
+     → token in ~14-17s.
    - success → HTTP 200 `{"confirmed":false}` (verification required)
    - `+tag` aliases → 400 "Please use an email address without a plus tag"
    - disposable domains (mail.tm etc.) → `email_not_allowed`
-   - too many tries from one IP → "Too many signup attempts. Please wait and try again later."
+   - too many tries from one IP → HTTP 400 `{"error":"Too many signup attempts. Please wait and try again later.","code":"signup_rate_limited"}`
+     after ~2 accounts from Cloudflare Worker egress. Fix: route ONLY this register POST
+     through a proxy helper (`/http_post` on the solver VPS — fresh socks5 exit IP per call;
+     see `turnstile-remote-solver.md`); the rest (confirm/login/ensure/keys) stays on the Worker.
 3. Email: subject `Verify your Protoface email`, 6-digit code in body.
+   **OTP pitfall (2026-12-23):** snapshot inbox message ids BEFORE register and ignore them
+   after; extract every 6-digit candidate (keyword-adjacent first) and try `confirm` until it
+   succeeds — stale/shared inbox mails or other 6-digit numbers cause
+   `confirm failed: That confirmation code is incorrect.`
 4. `POST /api/auth/confirm {"email","code"}` → `{"confirmed":true}` (no link;
    the code is typed into the dashboard).
 5. NextAuth credentials login (cookie-jar client):
@@ -60,6 +74,13 @@ the site offers API-key access to media models after signup.
 - **Gate**: with a fresh free key, generation answers "Your API key is ready.
   Complete your first credit top-up or paid subscription payment to enable
   media API generation, then retry this request." — account creation works but
-  media stays disabled until the account pays. Report this to the user early.
+  the **API-key** flow stays disabled until the account pays.
+- **Studio `/create` bypass (2026-12-23):** the same free account CAN generate
+  images/video/speech/music/3D through the web Studio's own session-cookie routes
+  (`app.protoface.com/api/studio/*`, 50 credits/month) — reverse those instead of
+  the gated `/v1/run` API: `references/protoface-studio-quick-create.md`.
+  Free-plan visual outputs (images, edits, videos) carry a big protoface watermark
+  (`/api/billing` → `generations_watermarked: true`); speech MP3 has no watermark;
+  removal requires one real top-up on that account (never fake billing).
 - Cheap defaults in `protoface_media.PRESETS` (image ~1 cr: openai/gpt-image-2
   quality medium 1k; video lightricks/ltx-2.5-fast 480p).

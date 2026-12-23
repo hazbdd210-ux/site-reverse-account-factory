@@ -52,9 +52,9 @@ Turn any target site into a working auto-account creator. Output is production-r
    - Prefer gmail-style aliases when the site accepts them
 
 4. **Captcha**
-   - Cloudflare Turnstile → **Camoufox** persistent browser solver (explicit render HTML via `page.route` under target origin, duplicate-render guard, poll token, checkbox click at `box.x+20, box.y+height/2`). Patchright/playwright were unreliable on some widgets.
-   - Solve **lazily**: only when the API answers `CAPTCHA_REQUIRED`; send token in the site's header (e.g. `x-captcha-response`) and retry.
-   - With a proxy, verify browser egress IP == HTTP client egress IP before signup.
+   - Cloudflare Turnstile → **Camoufox** persistent browser solver (explicit render HTML via `page.route` under target origin, duplicate-render guard, pass the widget `action` from the bundle, callback writes token into `<input name="cf-turnstile-response">` and you poll that DOM input — NOT `window.turnstileToken` (isolated world), checkbox click at `box.x+20, box.y+height/2`). Patchright/playwright were unreliable on some widgets.
+   - Solve **lazily** when the site answers `CAPTCHA_REQUIRED` (send token in the site's header e.g. `x-captcha-response` and retry), but check the bundle/signup-config first: sites that render the widget unconditionally (protoface `action:"signup"`) must be solved proactively with the matching `action`; a token without it is rejected `challenge_failed`.
+   - With a proxy, comparing browser vs HTTP egress IP is a diagnostic for a burnt proxy, not a universal rule — Turnstile tokens are not IP-bound (test cross-IP portability; needed for Worker→VPS-solver flows).
    - reCAPTCHA / hCaptcha → same browser approach or note 2captcha-style service if user has key
    - Store sitekey as constant. See `references/cloudflare-turnstile-camoufox.md`.
 
@@ -153,8 +153,11 @@ Verified facts (full manual + evidence: `references/opencode-bridge.md`,
   CC 15-file E2E exit 0 with no visible 500/429. See
   `references/opencode-bridge-full-investigation-2026-12-22.md`.
 - **Errors:** context overflow / local byte cap → 400 `invalid_request_error`
-  `prompt is too long: N tokens > M maximum` (triggers Claude Code
-  compaction); 403/network/5xx → 500 `api_error` + `x-should-retry: true`.
+  `prompt is too long: N tokens > M maximum` (triggers Claude Code compaction);
+  upstream 403 abuse/free-tier (retried) → 500 `api_error` + `x-should-retry: true`;
+  upstream 403 generic (e.g. auth) → 403 `permission_error` (no retry); upstream 401 →
+  401 `authentication_error`; network/5xx → 500 `api_error` with `x-should-retry` when
+  retryable; other upstream 4xx pass through. Full table: `references/opencode-bridge.md` §10.
 - **Secrets:** `config.json` mode 600 holds auth token + proxy password; never
   print/zip it; redact proxy password as `op-...REDACTED...`. Don't overwrite
   `/root/.claude/settings.json`.
@@ -262,9 +265,9 @@ defaults `accounts/` and `outputs/` next to itself.
 | OAuth-only (Google/Microsoft) | Stop pure HTTP path. Offer browser OAuth automation or ask user for token strategy |
 | Magic link only | Temp email + poll + open link |
 | Heavy bot protection / fingerprint | Browser path required; document limitations |
-| Need sticky IP per account / Turnstile IP burned | ipfoxy `-sessid-<name>-ttl-30` or op.wtf `sid-<name>`; verify exit IP via ipify before signup (`references/proxy-and-bridge.md`) |
+| Need sticky IP per account / Turnstile IP burned | ipfoxy `customer-...-sid-<name>-ttl-30` (works over HTTP and `socks5h://`; fresh `-sid-ts<hex>` per solve) — preferred; op.wtf `sid-<name>` was down on 2026-12-23 (health-check with `curl -x <proxy> https://api.ipify.org` before use); verify exit IP via ipify (`references/proxy-and-bridge.md`) |
 | TanStack Start app (`/_serverFn/<hash>`, `x-tss-serialized`) | Seroval JSON codec + server fn client (`references/tanstack-seroval-api.md`) |
-| Signup needs Turnstile but API runs on Worker/CI (no browser) | remote Turnstile solver over HTTP: `POST /turnstile {url, sitekey}` + `X-API-Key` (`references/turnstile-remote-solver.md`) |
+| Signup needs Turnstile but API runs on Worker/CI (no browser) | remote Turnstile solver over HTTP: `POST /turnstile {url, sitekey, action?}` + `X-API-Key`; match the site's widget `action`; sites keeping the token in React state need explicit render, not the generic `{url}` flow (`references/turnstile-remote-solver.md`) |
 | User wants the client as a hosted API on Cloudflare | port to Pages Functions (JS): seroval codec, fetch, secrets, KV (`references/cloudflare-pages-functions-port.md`) |
 | Public API is billing-gated ("complete your first top-up") but the site has a web Studio / quick-create | Free accounts still generate on the Studio's own session-cookie routes (`/api/studio/quick-create/*`); reverse those (`references/protoface-studio-quick-create.md`) |
 | Free-tier outputs come out watermarked | `/api/billing` → `generations_watermarked: true`; official removal = one top-up per account (never fake billing); audio is often clean; look for non-watermarked alternative sources for images (`references/protoface-studio-quick-create.md` § Watermark) |
@@ -287,9 +290,9 @@ defaults `accounts/` and `outputs/` next to itself.
 - Read `references/emailnator-mini.md` when wiring temp email.
 - Read `references/cloudflare-turnstile-camoufox.md` before writing a Turnstile solver.
 - Read `references/better-auth-otp.md` for passwordless OTP sites.
-- Read `references/opencode-bridge.md` for the complete local OpenCode free-gateway ↔ Anthropic bridge manual (topology, config, HTTP API, model/byte/token limits, translation, session ids, 9-transport rotation chain, error mapping, gateway UA lanes/shape gates, per-session-ID 10-request #11 wall + SID/IP double lock + per-IP 40-request quota, Claude Code setup/retry behavior, code map, operational checklist). Evidence appendices: `references/opencode-bridge-full-investigation-2026-12-22.md` (10-phase empirical investigation), `references/opencode-bridge-test-429.md` (Dec 21 429/rotation proof), `references/opencode-bridge-test-quota.md` (Dec 22 per-IP 40 verdict; per-session claims superseded).
+- Read `references/opencode-bridge.md` for the complete local OpenCode free-gateway ↔ Anthropic bridge manual (topology, config, HTTP API, model/byte/token limits, translation, session ids, 9-transport rotation chain, error mapping, gateway UA lanes/shape gates, per-session-ID 10-request #11 wall + SID/IP double lock + per-IP 40-request quota, Claude Code setup/retry behavior, code map, operational checklist). Evidence appendices: `references/opencode-bridge-full-investigation-2026-12-22.md` (10-phase empirical investigation), `references/opencode-bridge-protocol-audit-2026-12-22.md` (protocol audit → 1,287-line hardened bridge), `references/opencode-bridge-test-429.md` (Dec 21 429/rotation proof), `references/opencode-bridge-test-quota.md` (Dec 22 per-IP 40 verdict; per-session claims superseded).
 - Read `references/bridge-anything/SKILL.md` (+ `references/bridge-anything-integration.md`) when building a REST/MCP/CLI bridge to legacy/on-prem software without an API; details in `references/bridge-anything/references/{bridge-blueprint,find-the-data,legal-and-data-protection,publish-to-opencoupler}.md`.
-- Read `references/proxy-and-bridge.md` when the signup must run through a sticky proxy (includes live provider cheat-sheets: ipfoxy, op.wtf, aeon — URL shapes, sticky/geo usernames, burnt-IP rule, health probe; op.wtf section also feeds the opencode-bridge pool).
+- Read `references/proxy-and-bridge.md` when the signup must run through a sticky proxy (includes live provider cheat-sheets: ipfoxy, op.wtf, aeon — URL shapes, sticky/geo usernames, burnt-IP rule, health probe; ipfoxy SOCKS5 `-sid-` is the current solver proxy, op.wtf had an outage on 2026-12-23 — health-check before use; op.wtf section also feeds the opencode-bridge pool).
 - Read `references/tanstack-seroval-api.md` for post-signup / SPA server-function APIs.
 - Read `references/turnstile-remote-solver.md` when Turnstile must be solved by a remote browser service (VPS) or from a Cloudflare Worker.
 - Read `references/emailnator-full-client.md` for the full Emailnator client (domain/alias types, CAPTCHA/locked rows, CLI).

@@ -73,7 +73,7 @@ Headers for `/api/studio/*`: `Origin: https://app.protoface.com`,
 | google/gemini-omni-1.2-flash video.edit | 720p · 360p · economy 720p (5s input) | 63 · 29 · 54 | 360p ~95s → 2.2MB |
 | music.generate | — | from 4 (minimax/music-02) | — |
 | 3d.generate | — | from 11 (tripo3d/h3.1) | — |
-| video.generate cheapest | 480p | from 3 (seedance-v1-pro-fast, pixverse-v6) | — |
+| video.generate cheapest | from_credits 3 (meter second, min 3) | seedance-v1-pro-fast / pixverse-v6 quoted **7 cr for 480p/5s** | ~48-62s |
 
 Omni ops: `video.generate` (prompt; params aspect_ratio 16:9|9:16, duration 3-15 default 5,
 economy_mode, resolution 360p|720p|1080p|4k default 720p), `video.animate` (image first-frame
@@ -204,6 +204,41 @@ B=https://protoface-api.pages.dev; python3 -c 'import base64,json,sys;print(json
 - Each `new_account:true` run creates another account (50 cr each, monthly). Mind the signup
   rate limit (handled by register via `/http_post`); a failed confirm aborts before any credit
   is spent.
+
+## Worker contract details (from src/studio.js + functions/api/studio/*.js)
+
+- **Auth guard:** every `/api/studio/*` and `/api/protoface/*` handler checks `env.API_KEY` — if set,
+  require `x-api-key: <key>` or `Authorization: Bearer <key>`; if unset the API is open.
+- `resolveStudioAccount(env, body)` order: body `email`+`password` → env `PROTOFACE_STUDIO_EMAIL/PASSWORD`
+  → env `PROTOFACE_ACCOUNT_EMAIL/PASSWORD` → KV `pfacct:<email>` (filtered by `account_email`/`account`)
+  → create a new account (Emailnator + solver + OTP + confirm + login + ensure). `new_account: true`
+  skips the env/KV steps and always creates a fresh account. `no_create: true` (used by balance/catalog
+  unless `new_account=true` is passed) throws `NO_ACCOUNT` instead of creating.
+- `GET /api/studio/balance` query: `email`, `password`, `account_email`/`account`, `new_account=true`.
+- `GET /api/studio/catalog` query: `type`, `model`, `operation`, `available=0` (include unavailable),
+  `refresh=true` (bypass the 10-min module cache), `full=1` (raw upstream catalog); compact by default.
+- `POST /api/studio/tasks` body aliases: `prompt` or `text`; `params` object or `fields` object (raw
+  override, merged last); assets `image`/`images`, `video`/`videos`, `audio`/`audios`, or
+  `assets: {image, video, audio}`; `duration`/`duration_seconds` → `duration` param; `quality` → `resolution`
+  (when `resolution` is absent); `require_unlimited`; `idempotency_key`; `account_email`/`account`;
+  `email`+`password`.
+- `operation` inference when omitted: image + asset → `image.edit` else `image.generate`;
+  video + asset → `video.animate` else `video.generate`; audio → `speech.generate`/`music.generate`/…;
+  3d + asset → `3d.generate.from_image` else `3d.generate`; falls back to the first operation.
+  `kind` inference: from `operation` prefix, then keywords in `model` id, then `body.text && !body.prompt` → audio.
+- Uploader input mapping (`pickUploaderInput`): image → role `source-images` → `first-frame` →
+  `reference-images` → `last-frame`; video → `source-video` → `motion-video` → `reference-videos`;
+  audio → `source-audio` → `reference-audios`. `control.kind` `multi-uploader` (or `max_count > 1`) →
+  array of asset ids, else a single string. If the op has no uploader for a modality, image → 400
+  `NO_UPLOADER`; video/audio are silently ignored.
+- `GET /api/studio/asset`: `id` (task_id) required; `asset=<asset_id>` or `index=<n>` (defaults to
+  the first file); `disposition=attachment` for download. Streams with the file's content type and
+  filename; re-logins from the task's stored email/password if the cached cookies are stale.
+- KV layout (namespace `PF_TASKS`, TTL 7d unless noted): `pfstask:<task_id>` (task + email/password/
+  cookies/fields; stripped by `pub()` in responses), `pfsess:<email>` (session cookies, 12h),
+  `pfacct:<email>` (created accounts, 7d). Legacy API-key routes remain: `POST /api/protoface/account`,
+  `POST|GET /api/protoface/tasks`, `GET /api/protoface/quota`; unknown paths hit `[[catchall]]`
+  which lists endpoints; docs at `/docs.html` (redirects to `/docs`).
 
 ## Python client (`~/protoface-auto-accounts/protoface_studio.py`)
 

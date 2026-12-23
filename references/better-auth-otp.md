@@ -58,10 +58,19 @@ Send `Origin` + `Referer: <base>/text-to-image` (or `/login`), gzip accepted,
 7. New accounts commonly start with a small credit balance (6 on
    nanobanana3ai.cloud) plus a model-specific free trial (`modelTrial` in
    `/api/credits/balance`).
+   **2026-12-23 update (nanobanana3ai):** new accounts get `signupHold:
+   {gift:false, trial:true}` and `modelTrial: {remaining:0, reason:"not_eligible"}`
+   → only the 6 credits are usable (no free trial; nano-banana-3 1k = 10 cr is out
+   of reach). Always read `signupHold`/`modelTrial` from `/api/credits/balance`
+   before choosing a model.
 
 ## Check "is captcha even required?"
 
-In the live nanobanana run the OTP request succeeded without any
-`CAPTCHA_REQUIRED`; the Turnstile solver stayed dormant. So build the solver
-as a fallback path and log whether it was triggered. Don't gate account
-creation on a browser being installed unless the API actually asks.
+Historically (2026-12-20 run) the nanobanana OTP request succeeded without any
+`CAPTCHA_REQUIRED` and the solver stayed dormant. **2026-12-23 update:** the site
+now sets `VITE_OTP_CAPTCHA_EVERY_SEND:"true"` — send-otp ALWAYS requires a
+Turnstile token (`x-captcha-response`) and the sitekey is unchanged. So keep the
+solver as a fallback AND check the site config/bundle: when the widget is
+rendered unconditionally, solve proactively with the right `action`.
+Don't gate account creation on a browser being installed unless the API/site
+actually asks.

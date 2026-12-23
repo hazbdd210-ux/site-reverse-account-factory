@@ -22,6 +22,16 @@
 - Search page HTML / network for turnstile, recaptcha, hcaptcha
 - Extract sitekey (data-sitekey or sitekey: in JS)
 - Note render mode (explicit / implicit / managed)
+- **Widget options in the bundle**: grep JS chunks for `turnstile.render(` /
+  `action:` near `sitekey` — record the `action` (protoface: `"signup"`) and any
+  `cdata`. A token solved without the page's action is rejected `challenge_failed`.
+- **How the site stores the token**: does it write `input[name=cf-turnstile-response]`
+  (DOM-readable) or keep it only in React state via the callback (protoface →
+  generic page solver cannot see it; use explicit render + action)?
+- Is the widget rendered unconditionally on the signup page (solve proactively)
+  or only after a `CAPTCHA_REQUIRED` API response (lazy solver)?
+- Note any extra anti-bot form fields the real page sends (protoface register:
+  `displayedTermsVersion:"2026-12-04"`, `eventId:<uuid>`).
 
 ## Verification
 

@@ -59,15 +59,17 @@ jobs:
       - name: Show results (redacted)
         if: always()
         run: |
-          sed -E 's/(session_token=)[^[:space:]]*/\1***/' accounts_out/accounts.txt 2>/dev/null || true
+          # accounts.txt lines are email:password[:api_key] / email<TAB>cookie — never echo secrets.
+          awk -F'[:\t]' 'NF {print $1 " [redacted]"}' accounts_out/accounts.txt 2>/dev/null || true
           python - <<'PY' 2>/dev/null || true
           import json, pathlib
           p = pathlib.Path("accounts_out/accounts.jsonl")
+          SECRET_KEYS = ("password", "session_token", "session_cookie", "cookie", "api_key", "secret", "token")
           if p.exists():
               for line in p.read_text(encoding="utf-8").splitlines():
                   d = json.loads(line)
-                  for k in ("session_token", "session_cookie"):
-                      if d.get(k):
+                  for k in list(d):
+                      if (k in SECRET_KEYS or k.endswith(("_token", "_cookie", "_key"))) and d.get(k):
                           d[k] = "***"
                   print(json.dumps(d, ensure_ascii=False))
           PY

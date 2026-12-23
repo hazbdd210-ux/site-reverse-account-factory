@@ -113,7 +113,7 @@ header `x-claude-code-session-id`; `metadata.user_id` JSON contains
 | `models` | 10 ids (below) | Allow-list used by `/v1/models`, `pickModel`, health maps |
 | `proxy` | `http://res-any-sid-<ID>:op-...REDACTED...@proxy.op.wtf:58996` | Base proxy URL; rotating (no sid) is used as-is; fresh sticky replaces `-sid-.*` |
 | `auth_token` | `<redacted, 40 chars>` | Required on all endpoints except `/health` (via `x-api-key` or `Authorization: Bearer`) |
-| `project_id` | `<opencode-project-id>` | Sent as `x-opencode-project` (40-hex) |
+| `project_id` | `<opencode-project-id>` (40-hex, install-specific) | Sent as `x-opencode-project`; not a credential, keep your own value private |
 | `cwd` | `/root` | Working directory in the `<env>` system block |
 | `retries` | `10` | `MAX_ATTEMPTS` cap (transports usually 9, so 9) |
 | `proxy_attempts` | `7` | Number of fresh sticky transports before rotating + direct |

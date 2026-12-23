@@ -50,13 +50,21 @@ class Account:
   lazy import so code works without browsers installed). Patchright /
   playwright were unreliable on some Turnstile widgets (blank/stuck).
 - Serve explicit-render HTML under target origin via `page.route` with a
-  duplicate-render guard + error callback
-- Poll `window.turnstileToken` (~60 attempts); optional checkbox click inside
-  `challenges.cloudflare.com` iframe at `box.x + 20, box.y + height/2`
+  duplicate-render guard + error callback; pass the widget `action` the site's
+  bundle uses (e.g. `action:"signup"` for protoface — a token without it is
+  rejected `challenge_failed`)
+- The render callback must ALSO write the token into a hidden
+  `<input name="cf-turnstile-response">`; poll that DOM input (~60 attempts,
+  `page.evaluate` runs in an isolated world and cannot see `window.turnstileToken`);
+  optional checkbox click inside `challenges.cloudflare.com` iframe at
+  `box.x + 20, box.y + height/2`
 - Thread-safe lock; close() stops browser; save debug screenshot on failure
-- Only invoked on `CAPTCHA_REQUIRED`; retry request with `x-captcha-response`
-- When proxied, compare browser public IP vs urllib public IP before signup
-- See `references/cloudflare-turnstile-camoufox.md`
+- Invoked lazily on `CAPTCHA_REQUIRED` OR proactively when the signup page always
+  renders the widget (check the bundle/signup-config); retry request with
+  `x-captcha-response` / `turnstileToken`
+- When proxied, compare browser public IP vs urllib public IP as a diagnostic
+  (burnt proxy); tokens are not universally IP-bound — test cross-IP portability
+- See `references/cloudflare-turnstile-camoufox.md` and `references/turnstile-remote-solver.md`
 
 ## Proxy layer (optional but common)
 
