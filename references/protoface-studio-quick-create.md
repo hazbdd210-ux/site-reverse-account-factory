@@ -118,8 +118,9 @@ resolution), `video.reference` (prompt + images + reference_videos + aspect_rati
   `TSSE Lavf...`, duration matches the text, no extra audio/metadata.
 - Official removal: one top-up (any credits) or paid plan on that account →
   `generations_watermarked: false` permanently **for that account only** (Stripe checkout;
-  credit = $0.01, `extra_credit_unit_micros: 10000`). Not achievable for free; do not try to
-  fake the billing state.
+  credit = $0.01, `extra_credit_unit_micros: 10000`; `/api/billing` exposes
+  `qualifying_spend_cents`, `can_buy_credits`, `plan.monthly_price_cents`, `credit_buckets`).
+  Not achievable for free; do not try to fake the billing state.
 - Free watermark-free **images**: the separate `nb3-api` (nanobanana3ai.cloud, image-only models)
   produces clean images (verified visually). No free watermark-free video source in this stack.
 - The free plan is also throttled: `studio_generation_concurrency: 1`, generations "delayed".

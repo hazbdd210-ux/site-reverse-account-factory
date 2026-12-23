@@ -79,7 +79,9 @@ The username/password come from the user each time (env `PROXY`, `NANO_PROXY`,
   `gate-de.ipfoxy.io` — all on port **58688**, **HTTP and SOCKS5 on the same
   port** (so `http://user:pass@host:58688` and `socks5://...` both work).
 - Username format: `<account>` = rotating IP per request; sticky =
-  `<account>-sessid-<name>-ttl-30` (`ttl-30` = minutes). Geo targeting:
+  `<account>-sessid-<name>-ttl-30` (`ttl-30` = minutes). Over SOCKS5 the
+  `<account>-sid-<name>-ttl-30` form also works (tested 2026-12-23) and is what
+  the solver/template expects — it splits on `-sid-` to rotate the sid per solve. Geo targeting:
   `<account>-cc-US-st-Florida-city-Miami`, or `-sessid-<name>-cc-us-...`.
 - Each new `sessid` = new exit IP; the same sessid sticks for the TTL (tested
   twice: same IP). Rotating requests got Mexico/Thailand in a row.
