@@ -609,3 +609,39 @@ Note: the balance endpoint returns signupHold and modelTrial per account; check
   50 cr/month so 720p 8s fits exactly; use 360p or economy_mode for longer.
 - Sharing generated media: tmpfiles.org `POST /api/v1/upload` (file + expire up to 172800s);
   direct file link = page URL with `/dl/` (`references/generated-media-hosting.md`).
+
+## Token Harbor (tokenharbor.ai) — server-action signup + `thk_live_` keys + free tier (2026-12-23)
+
+- Next.js App Router site whose signup form is a **server action** (no REST register endpoint):
+  chunks contain `createServerReference("<40-50 hex id>", ..., "signUp")`. Submit =
+  `POST /login?mode=signup` with `Next-Action: <id>`, `Accept: text/x-component`, and the React
+  `encodeReply([undefined, formData])` multipart body (`_1_$ACTION_REF_1`, `_1_$ACTION_1:0` =
+  `{"id":"<id>","bound":"$@1"}`, `_1_$ACTION_1:1` = `["$undefined"]`, `_1_$ACTION_KEY` = `k<32hex>`,
+  then `_1_<field>`). A naive `0=["$undefined","$K1"]` + `1_<field>` body decodes but yields
+  HTTP 500 `{"digest":"1211687003"}`. Easier and reliable: let Camoufox fill the real form.
+- Signup precheck: `GET /api/auth/signup-precheck?fp=<uuid>` → `{needCaptcha, token}`;
+  `issueSignupPrecheckToken` action refreshes it; Turnstile sitekey `0x4AAAAAADBuC8Knz1EJZx9-`,
+  action `signup`, only when needCaptcha. Fields: email, password (>=12), age_confirmed=1,
+  device_fingerprint (uuid in localStorage `th_did`), timezone, precheck_token, optional invite_code.
+- Signup is network-restricted: ipfoxy US/GB sticky residential sessid (`-cc-US-sessid-<name>-ttl-30`)
+  passed; VPS/Hetzner and many other exits got "Too many sign-ups from this network" or
+  "Your IP or email service is not supported". ipfoxy `-sid-` rotates per request; `-sessid-` is sticky.
+  Emailnator domain addresses pass; Emailnator dotGmail/googlemail aliases → "already on board".
+- Free models consent: dashboard modal → `POST /api/me/privacy {free_models_enabled:true,
+  shown_text:<exact modal innerText>, screen:"consent_modal", path:"/dashboard"}` (wrong text →
+  400 `reload_and_retry` `reason:"stale_text"`); `GET /api/me/privacy` exposes
+  `consent_version` vs `required_consent_version` (2).
+- Email verify: mail from verify@tokenharbor.ai with `https://tokenharbor.ai/verify-email?token=...`;
+  open in the same browser → `/dashboard?verify=success`.
+- API keys (session only, no key-management API): `POST /api/keys {"label":"auto"}` → 201
+  `{key:{id,...}, plaintext:"thk_live_<64>"}`; `POST /api/keys/reveal {keyId}`; `GET /api/keys`;
+  `PATCH/DELETE /api/keys/<id>`. Use Bearer on `https://tokenharbor.ai/v1` (OpenAI + Anthropic shaped).
+- Free tier: `/api/me/free-tier` or `/api/cli/free-tier` → `{model_ids, unlocked, activated,
+  exhausted, used_pct, free_unavailable}`. Fresh account: used_pct 0 / free_unavailable null.
+  Free request (`deepseek-v4.1-flash:free`) → 429 `rate_limit_exceeded` (60s per-IP window), then
+  429 `free_tier_limit_reached` "Free allowance isn't available for this account at the moment" and
+  the account flips to `free_unavailable: true, used_pct: 100`. From VPS/other proxy IPs it reports
+  free_unavailable immediately → the free allowance is tied to network/account reputation (shared
+  residential proxies usually fail). Hammering 429s escalates Retry-After (observed 3417 s).
+- Deliverables: `~/tokenharbor-auto-accounts/{tokenharbor_auto.py, th_api.py, accounts.jsonl}`,
+  docs `~/docs/05-tokenharbor.md`; 7 accounts + keys in `~/.env` (`TOKENHARBOR_ACCOUNT_N_*`).
