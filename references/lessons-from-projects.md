@@ -422,11 +422,13 @@ Earlier notes in this file are partly wrong; these supersede them:
      socks5h). Same sid over socks5 and http = same exit IP.
      **Update 2026-12-23:** op.wtf went down (ipify + challenges.cloudflare.com timeouts);
      the solver's `TS_PROXY` is now ipfoxy SOCKS5
-     (`socks5h://customer-...-sid-tsbase-ttl-30:<pass>@gate-sg.ipfoxy.io:58688`, fresh
-     `-sid-ts<hex>` per solve). Health-check any proxy before blaming the solver.
+     (`socks5h://customer-...-sessid-tsbase-ttl-30:<pass>@gate-sg.ipfoxy.io:58688`, fresh
+     `-sessid-ts<hex>-ttl-30` per solve — ipfoxy `-sessid-` is sticky, `-sid-` rotates per
+     request). Health-check any proxy before blaming the solver.
   3. **fresh sticky sid per solve** — an IP used for ~dozens of solves gets burnt
      (widget renders but never issues a token). Build new username
-     `<base>-sid-<random8>` per attempt and strip any old `-sid-…` suffix.
+     `<base>-sessid-<random8>-ttl-30` per attempt and strip any old `-sid-`/`-sessid-` suffix
+     (ipfoxy: `-sessid-` sticky, `-sid-` rotates per request).
   4. `geoip`: Camoufox `geoip=True` fetches ipecho.net through the proxy (flaky,
      InvalidIP timeout) — instead fetch exit IP via `curl -x socks5h://… https://api.ipify.org`
      and pass the IP string: `Camoufox(geoip="<ip>")`.
@@ -552,8 +554,8 @@ Note: the balance endpoint returns signupHold and modelTrial per account; check
   `{email, password, legalAccepted:true, displayedTermsVersion:"2026-12-04", eventId:<uuid>, turnstileToken}`;
   success response is `{"confirmed":false}` (verification code email follows), not an `ok:true` body.
 - Proxy: op.wtf went down (ipify + challenges.cloudflare.com time out) → switch solver
-  `TS_PROXY` to ipfoxy socks5 `socks5h://customer-...-sid-<base>-ttl-30:<pass>@gate-sg.ipfoxy.io:58688`
-  (fresh random sid per solve → new exit IP). Also `canvas_noise=False` in `main.py`
+  `TS_PROXY` to ipfoxy socks5 `socks5h://customer-...-sessid-<base>-ttl-30:<pass>@gate-sg.ipfoxy.io:58688`
+  (fresh random `-sessid-<hex>-ttl-30` per solve → new exit IP; `-sid-` rotates per request). Also `canvas_noise=False` in `main.py`
   `_browser_kwargs` and `await solver._ensure_pool()` in ts_service startup (CloudflareSolver
   only starts its pool in `__aenter__`; without it every generic solve errors
   "BrowserPool is not started").
@@ -648,4 +650,5 @@ Note: the balance endpoint returns signupHold and modelTrial per account; check
   sticky sid. `th_api.py` stops on `free_tier_limit_reached` and only retries `rate_limit_exceeded`
   when `Retry-After` is small.
 - Deliverables: `~/tokenharbor-auto-accounts/{tokenharbor_auto.py, th_api.py, accounts.jsonl}`,
-  docs `~/docs/05-tokenharbor.md`; 7 accounts + keys in `~/.env` (`TOKENHARBOR_ACCOUNT_N_*`).
+  docs `~/docs/05-tokenharbor.md` (also `emailnator.py`, `README.md` in the project); 9 accounts +
+  keys in `~/.env` (`TOKENHARBOR_ACCOUNT_1..9_{EMAIL,PASSWORD,API_KEY,KEY_ID}`, `TOKENHARBOR_API_KEY`).

@@ -32,8 +32,10 @@ The real service contract (the template implements all of it):
   add `canvas_noise=False` in `_browser_kwargs` too (LeakWarning bot tell).
 - Explicit mode runs the sync Camoufox solver in a thread (`asyncio.to_thread`), tries 2 times,
   and passes `action` into the HTML template.
-- `TS_PROXY` should be a SOCKS5 URL with an ipfoxy-style `-sid-<name>` username; the service
-  generates a fresh `-sid-<hex>` per solve (new exit IP), fetches the exit IP via ipify for
+- `TS_PROXY` should be a SOCKS5 URL with an ipfoxy-style **sticky** `-sessid-<name>-ttl-30`
+  username (ipfoxy: `-sessid-` pins the exit IP for the TTL; `-sid-` rotates on every request —
+  tested 2026-12-23). The service generates a fresh `-sessid-<hex>-ttl-30` per solve, so the
+  exit IP is stable for that solve; it fetches the exit IP via ipify through the same proxy for
   `geoip=<ip>` and sets `canvas_noise=False`.
 
 ## When the generic flow cannot work
@@ -109,10 +111,12 @@ for frame in page.frames:
   returned a token in 15-18s; the async port inside a long-lived browser pool
   never produced a token. If your solver pool is async, run the explicit solve
   in a thread (`await asyncio.to_thread(...)`) with its own sync Camoufox.
-- **Sticky proxy sid = IP**: an IP that already failed a few challenges is
-  "burned" (widget shows, clicks work, no token). Change the sticky sid
-  (`...-sid-<newname>-ttl-30`) to get a fresh exit IP. Verify exit IP with ipify
-  through the same proxy URL before/after.
+- **Sticky proxy session = IP**: an IP that already failed a few challenges is
+  "burned" (widget shows, clicks work, no token). On ipfoxy the sticky form is
+  `...-sessid-<newname>-ttl-30` (same name → same exit IP for the TTL); `...-sid-<name>`
+  rotates on every request instead (tested 2026-12-23: 3 requests with one `-sid-` gave
+  3 different IPs; one `-sessid-` gave the same IP 3×). Change the `-sessid-` name to get
+  a fresh exit IP. Verify exit IP with ipify through the same proxy URL before/after.
 - Browser console noise is normal: `WebGPU is disabled by blocklist`, `WebGL
   context was lost`, `Blocked ... canvas data`, `Permissions Policy ...`. The
   real failures are `Ignored message from wrong origin` (route hijack) and
@@ -144,7 +148,7 @@ Camoufox prints LeakWarnings for each tell; fix them all:
 | `Canvas and WebGL readback return random data` | `canvas_noise=False` |
 | (`Disabling Cross-Origin-Opener-Policy … can potentially be detected`) | `disable_coop=True` is optional; was not required |
 
-Also: per-solve fresh sticky `-sid-` (burnt IPs never emit a token) and the
+Also: per-solve fresh sticky `-sessid-<hex>-ttl-30` (burnt IPs never emit a token) and the
 isolated-world token read above. After these, token came in ~6.5 s (len ~688).
 The LeakWarning text is in `camoucore/camoucat/warnings.yml` inside the venv —
 read it when a new warning appears.
@@ -160,7 +164,8 @@ read it when a new warning appears.
   `cf-ray` + `1003`, it's the edge rejecting the URL, not your server.
 - Put URL + key in secrets: `TURNSTILE_SOLVER_URL`, `TURNSTILE_API_KEY`;
   the Worker calls `POST {url}/turnstile` with
-  `{"url": BASE_URL + "/", "sitekey": TURNSTILE_SITEKEY}`.
+  `{"url": BASE_URL + "/signup", "sitekey": TURNSTILE_SITEKEY, "action": "signup"}` (send the
+  widget `action` the site uses; omit it only when the site's widget has none).
 - Token portability: nanobanana3ai accepted the token from a different IP than
   the solver's egress (send-otp with `x-captcha-response: <token>` → 200).
   Same-IP matching is only guaranteed for the browser-solving site itself; test
@@ -187,10 +192,12 @@ After=network-online.target
 
 [Service]
 EnvironmentFile=-/root/ts.env            # TS_API_KEY=...
-Environment=TS_PROXY=socks5h://customer-...-sid-tsbase-ttl-30:<pass>@gate-sg.ipfoxy.io:58688
+Environment=TS_PROXY=socks5h://customer-...-sessid-tsbase-ttl-30:<pass>@gate-sg.ipfoxy.io:58688
 Environment=TS_PORT=8080
 WorkingDirectory=/opt/ts
 ExecStart=/usr/bin/xvfb-run -a /opt/ts-venv/bin/python -m uvicorn ts_service:app --host 0.0.0.0 --port 8080
+# NOTE: the shipped template is assets/templates/turnstile_service.py — either copy it to
+# /opt/ts/ts_service.py or use `turnstile_service:app` in ExecStart.
 Restart=always
 RestartSec=5
 
@@ -254,12 +261,13 @@ a token in 14-17s again.
 
 Health check from the VPS:
 ```bash
-curl -s -m 12 -x "socks5h://USER-siddummy:PASS@gate-sg.ipfoxy.io:58688" https://api.ipify.org
+curl -s -m 12 -x "socks5h://USER-sessid-dummy-ttl-30:PASS@gate-sg.ipfoxy.io:58688" https://api.ipify.org
 curl -s -m 15 -o /dev/null -w '%{http_code} %{time_total}s\n' -x "socks5h://..." https://challenges.cloudflare.com/turnstile/v0/api.js
 ```
-ipfoxy socks5 accepts the same sticky username pattern as http and rotates on `-sid-`:
-`socks5h://customer-<id>-sid-<name>-ttl-30:<pass>@gate-sg.ipfoxy.io:58688` (each new
-name → new exit IP). Switch `TS_PROXY` in the systemd unit and restart.
+ipfoxy socks5 accepts the same username pattern as http: sticky =
+`socks5h://customer-<id>-sessid-<name>-ttl-30:<pass>@gate-sg.ipfoxy.io:58688` (same name →
+same exit IP for the TTL; each new name → new exit IP). `-sid-<name>` instead rotates on
+every request. Switch `TS_PROXY` in the systemd unit and restart.
 Note: inline `Environment=TS_PROXY=...` in the unit overrides `EnvironmentFile` — edit
 the unit itself.
 
@@ -279,7 +287,7 @@ POST {TURNSTILE_SOLVER_URL}/http_post   X-API-Key: <key>
 ```
 
 Implementation (see template): allowlist host (`TS_FORWARD_HOSTS`, default
-`app.protoface.com`), build a fresh `socks5h://...-sid-<random>` from TS_PROXY, run
+`app.protoface.com`), build a fresh `socks5h://...-sessid-<random>-ttl-30` from TS_PROXY, run
 `curl -x <socks> -X POST ... --data-binary @-`, return `{status, body}`. The token was
 solved via ipfoxy with another sid (different IP) and was still accepted — siteverify
 does not bind the token to the solving IP.

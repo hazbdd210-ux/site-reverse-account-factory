@@ -16,6 +16,7 @@ Turn any target site into a working auto-account creator. Output is production-r
   images, query credits, export data, API clients) or to package the toolkit
   into a folder/CLI
 - User says "اعمل زي المشروع ده لموقع X" or "reverse this site for accounts"
+- User wants an AI-gateway account/API key (Token Harbor: signup + free-models consent + `thk_live_` key + OpenAI/Anthropic-compatible API)
 - User asks about `/opt/opencode-bridge`, Claude Code on OpenCode free models
   (`deepseek-v4.1-flash-free`), 1M-token prompts, or 429/quota/proxy rotation
   through the local Anthropic bridge
@@ -105,6 +106,10 @@ Turn any target site into a working auto-account creator. Output is production-r
 
 ## OpenCode free-gateway bridge (local Anthropic endpoint for Claude Code)
 
+> Note: Claude Code on this host can also point directly at Token Harbor (Anthropic-compatible
+> `https://tokenharbor.ai`, `ANTHROPIC_AUTH_TOKEN=thk_live_...`, `ANTHROPIC_MODEL=deepseek-v4.1-flash:free[1m]`,
+> `CLAUDE_CODE_MAX_CONTEXT_TOKENS=1048576`) — see `references/tokenharbor-account-factory.md`.
+
 `/opt/opencode-bridge/` is a Bun bridge on `127.0.0.1:5052` (systemd
 `opencode-bridge`) exposing Anthropic `/v1/messages` backed by OpenCode free
 models via `https://opencode.ai/inference/openai/v1` (`Bearer public`).
@@ -156,8 +161,9 @@ Verified facts (full manual + evidence: `references/opencode-bridge.md`,
   `prompt is too long: N tokens > M maximum` (triggers Claude Code compaction);
   upstream 403 abuse/free-tier (retried) → 500 `api_error` + `x-should-retry: true`;
   upstream 403 generic (e.g. auth) → 403 `permission_error` (no retry); upstream 401 →
-  401 `authentication_error`; network/5xx → 500 `api_error` with `x-should-retry` when
-  retryable; other upstream 4xx pass through. Full table: `references/opencode-bridge.md` §10.
+  401 `authentication_error`; network error (status 0) → 500 `api_error`; upstream 5xx →
+  the upstream status (5xx) as `api_error`, `x-should-retry` when retryable; other upstream
+  4xx pass through. Full table: `references/opencode-bridge.md` §10.
 - **Secrets:** `config.json` mode 600 holds auth token + proxy password; never
   print/zip it; redact proxy password as `op-...REDACTED...`. Don't overwrite
   `/root/.claude/settings.json`.
@@ -265,7 +271,7 @@ defaults `accounts/` and `outputs/` next to itself.
 | OAuth-only (Google/Microsoft) | Stop pure HTTP path. Offer browser OAuth automation or ask user for token strategy |
 | Magic link only | Temp email + poll + open link |
 | Heavy bot protection / fingerprint | Browser path required; document limitations |
-| Need sticky IP per account / Turnstile IP burned | ipfoxy `customer-...-sid-<name>-ttl-30` (works over HTTP and `socks5h://`; fresh `-sid-ts<hex>` per solve) — preferred; op.wtf `sid-<name>` was down on 2026-12-23 (health-check with `curl -x <proxy> https://api.ipify.org` before use); verify exit IP via ipify (`references/proxy-and-bridge.md`) |
+| Need sticky IP per account / Turnstile IP burned | ipfoxy **sticky** = `customer-...-cc-<CC>-sessid-<name>-ttl-30` (same exit for ttl minutes; works over HTTP and `socks5h://`); `-sid-<name>` rotates per request (a fresh `-sessid-<hex>-ttl-30` per solve = stable IP per solve); op.wtf `sid-<name>` was down on 2026-12-23 (health-check with `curl -x <proxy> https://api.ipify.org` before use); verify exit IP via ipify (`references/proxy-and-bridge.md`) |
 | TanStack Start app (`/_serverFn/<hash>`, `x-tss-serialized`) | Seroval JSON codec + server fn client (`references/tanstack-seroval-api.md`) |
 | Signup needs Turnstile but API runs on Worker/CI (no browser) | remote Turnstile solver over HTTP: `POST /turnstile {url, sitekey, action?}` + `X-API-Key`; match the site's widget `action`; sites keeping the token in React state need explicit render, not the generic `{url}` flow (`references/turnstile-remote-solver.md`) |
 | User wants the client as a hosted API on Cloudflare | port to Pages Functions (JS): seroval codec, fetch, secrets, KV (`references/cloudflare-pages-functions-port.md`) |
@@ -274,7 +280,8 @@ defaults `accounts/` and `outputs/` next to itself.
 | Signup rate-limited from Cloudflare Worker egress ("Too many signup attempts") | Route only the register POST through the solver VPS `/http_post` (fresh socks5 sid per call); Workers themselves cannot use proxies (`references/turnstile-remote-solver.md`) |
 | Explicit-render token rejected `challenge_failed` though the solver returned one | Widget `action` mismatch — grep the bundle for `turnstile.render({sitekey, action})` and send the same `action` (`references/turnstile-remote-solver.md`) |
 | Next.js App Router signup form (no REST endpoint; `createServerReference` / server-action ids in chunks) | Either Camoufox fills the real form, or POST to the page URL with `Next-Action: <id>` + React `encodeReply` multipart (`_1_$ACTION_REF_1`, `_1_$ACTION_1:0`, `_1_$ACTION_1:1`, `_1_$ACTION_KEY`, `_1_<field>`) (`references/tokenharbor-account-factory.md`) |
-| Dashboard has "Enable free models?" consent / free-tier card | POST `/api/me/privacy {free_models_enabled:true, shown_text, screen:"consent_modal", path}` (exact modal text) or click it; check `GET /api/me/free-tier` (`free_unavailable`, `used_pct`, `consent_version`=required) (`references/tokenharbor-account-factory.md`) |
+| Signup says "Too many sign-ups from this network" / "Your IP or email service is not supported" | Retry with a fresh sticky residential sessid (`-cc-US/-cc-GB -sessid-<hex>-ttl-30`); VPS/datacenter exits are rejected; Emailnator domain addresses pass, dotGmail/googlemail aliases answer "already on board" (`references/tokenharbor-account-factory.md`) |
+| Dashboard has "Enable free models?" consent / free-tier card | POST `/api/me/privacy {free_models_enabled:true, shown_text, screen:"consent_modal", path}` (exact modal text) or click it; check `GET /api/me/privacy` (`consent_version` == `required_consent_version`) and `GET /api/me/free-tier` / `GET /api/cli/free-tier` (`free_unavailable`, `used_pct`) (`references/tokenharbor-account-factory.md`) |
 | Need to show generated media to the user | Upload to tmpfiles.org API, return page + `/dl/` links (`references/generated-media-hosting.md`) |
 | Solver returns no token / hangs / `BrowserPool is not started` | Check the proxy first (`curl -x <proxy> https://api.ipify.org`; op.wtf was down 2026-12-23 → ipfoxy SOCKS5), call `await solver._ensure_pool()` at startup, `canvas_noise=False`, fresh `-sid-` per solve, read the token from the DOM input (isolated world); `600010` = LeakWarnings (`references/turnstile-remote-solver.md`) |
 | `wrangler pages deploy` fails on Termux/non-TTY ("non-interactive … CLOUDFLARE_API_TOKEN" / invalid token 9109) | Run under a pseudo-TTY (`script -q -e -c "…" /dev/null`), `rm -rf ~/.wrangler` (empty dir shadows `~/.config/.wrangler`), and unset the stale `CLOUDFLARE_API_TOKEN` from `.env` (`references/cloudflare-pages-functions-port.md`) |
@@ -291,12 +298,12 @@ defaults `accounts/` and `outputs/` next to itself.
 
 - Read `references/architecture.md` for the canonical class shapes and constants.
 - Read `references/capture-checklist.md` before any network work.
-- Read `references/emailnator-mini.md` when wiring temp email.
+- Read `references/emailnator-mini.md` when wiring temp email (the full v1.0 client is `references/emailnator-full-client.md` — it is what ships in the project folders).
 - Read `references/cloudflare-turnstile-camoufox.md` before writing a Turnstile solver.
 - Read `references/better-auth-otp.md` for passwordless OTP sites.
 - Read `references/opencode-bridge.md` for the complete local OpenCode free-gateway ↔ Anthropic bridge manual (topology, config, HTTP API, model/byte/token limits, translation, session ids, 9-transport rotation chain, error mapping, gateway UA lanes/shape gates, per-session-ID 10-request #11 wall + SID/IP double lock + per-IP 40-request quota, Claude Code setup/retry behavior, code map, operational checklist). Evidence appendices: `references/opencode-bridge-full-investigation-2026-12-22.md` (10-phase empirical investigation), `references/opencode-bridge-protocol-audit-2026-12-22.md` (protocol audit → 1,287-line hardened bridge), `references/opencode-bridge-test-429.md` (Dec 21 429/rotation proof), `references/opencode-bridge-test-quota.md` (Dec 22 per-IP 40 verdict; per-session claims superseded).
 - Read `references/bridge-anything/SKILL.md` (+ `references/bridge-anything-integration.md`) when building a REST/MCP/CLI bridge to legacy/on-prem software without an API; details in `references/bridge-anything/references/{bridge-blueprint,find-the-data,legal-and-data-protection,publish-to-opencoupler}.md`.
-- Read `references/proxy-and-bridge.md` when the signup must run through a sticky proxy (includes live provider cheat-sheets: ipfoxy, op.wtf, aeon — URL shapes, sticky/geo usernames, burnt-IP rule, health probe; ipfoxy SOCKS5 `-sid-` is the current solver proxy, op.wtf had an outage on 2026-12-23 — health-check before use; op.wtf section also feeds the opencode-bridge pool).
+- Read `references/proxy-and-bridge.md` when the signup must run through a sticky proxy (includes live provider cheat-sheets: ipfoxy, op.wtf, aeon — URL shapes, sticky/geo usernames, burnt-IP rule, health probe; ipfoxy SOCKS5 with `-sessid-<name>-ttl-30` (sticky; `-sid-` rotates per request) is the current solver proxy, op.wtf had an outage on 2026-12-23 — health-check before use; op.wtf section also feeds the opencode-bridge pool).
 - Read `references/tanstack-seroval-api.md` for post-signup / SPA server-function APIs.
 - Read `references/turnstile-remote-solver.md` when Turnstile must be solved by a remote browser service (VPS) or from a Cloudflare Worker.
 - Read `references/emailnator-full-client.md` for the full Emailnator client (domain/alias types, CAPTCHA/locked rows, CLI).
@@ -307,6 +314,7 @@ defaults `accounts/` and `outputs/` next to itself.
 - Read `references/cloudflare-pages-functions-port.md` for porting a Python creator/client to Cloudflare Pages Functions + deploying from Termux.
 - Read `references/lessons-from-projects.md` for pitfalls already solved on real sites.
 - Copy patterns from `assets/templates/` when generating new files (`turnstile_service.py` = ready FastAPI remote Turnstile service template).
+- Before pushing, optionally run the `reverse-skill-reviewer` subagent (template: `assets/templates/skill-reviewer-agent.md`, installed at `~/.claude/agents/reverse-skill-reviewer.md`) to review the skill for outdated / contradictory / missing content.
 
 ## Keeping this skill updated (required)
 

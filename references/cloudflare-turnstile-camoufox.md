@@ -22,7 +22,8 @@ the widget blank or stuck spinning; **Camoufox solved it reliably**.
 
 - Import lazily (`from camoufox.sync_api import Camoufox`) so modules import
   on machines without browsers.
-- Launch headless by default, with proxy settings split into
+- Launch headless by default for plain page work, but for Turnstile solves use **headed**
+  Camoufox under `xvfb-run` (headless is more detectable; the VPS solver runs headed). Proxy settings split into
   `server` / `username` / `password` (playwright format). For SOCKS5 through a
   local bridge, `server` is the bridge URL `http://127.0.0.1:<port>` (see
   `proxy-and-bridge.md`).
@@ -122,4 +123,4 @@ use a proxy and therefore always differs).
   SOCKS5 proxy, pass geoip=<exit ip>, canvas_noise=False) + fresh sticky sid
   per solve — see `turnstile-remote-solver.md` "Turnstile error 600010".
 - The remote solver service (`ts_service.py`) on the VPS should give every solve
-  a fresh `-sid-` and read the token from the DOM input (see the same reference).
+  a fresh sticky `-sessid-<hex>-ttl-30` and read the token from the DOM input (see the same reference).

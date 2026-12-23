@@ -20,10 +20,12 @@ Run:  TS_API_KEY=... TS_PROXY=http://user:pass@host:port xvfb-run -a python ts_s
 
 Env:
   TS_API_KEY        required key (X-API-Key header)
-  TS_PROXY          proxy URL, prefer SOCKS5 with a `-sid-<name>` username, e.g.
-                    socks5h://customer-...-sid-tsbase-ttl-30:<pass>@gate-sg.ipfoxy.io:58688
+  TS_PROXY          proxy URL, prefer SOCKS5 with a sticky `-sessid-<name>-ttl-30` username, e.g.
+                    socks5h://customer-...-sessid-tsbase-ttl-30:<pass>@gate-sg.ipfoxy.io:58688
                     (http:// works too, but SOCKS5 avoids Camoufox LeakWarnings).
-                    A fresh `-sid-<random hex>` is generated per solve -> new exit IP.
+                    ipfoxy `-sessid-` pins the exit IP for the TTL; `-sid-` rotates per request.
+                    A fresh `-sessid-<random hex>-ttl-30` is generated per solve -> new exit IP
+                    that stays stable for that solve (so the ipify geoip IP matches the browser).
                     Verified 2026-12-23: ipfoxy SOCKS5 on gate-sg.ipfoxy.io:58688.
   TS_PORT           listen port (default 8080 - use an allowed Workers port if the
                     caller is a Cloudflare Worker: 80, 443, 8080, 8443)
@@ -52,12 +54,13 @@ _attempts_by_ip = {}
 
 
 def _fresh_proxy_and_ip():
-    """Playwright proxy dict over SOCKS5 with a FRESH -sid- (new exit IP per solve)
+    """Playwright proxy dict over SOCKS5 with a FRESH sticky sessid (new exit IP per solve)
     + the exit IP (fetched via ipify through the same proxy) for Camoufox geoip.
 
-    Accepts both ipfoxy username forms: `...-sid-<name>-ttl-30` (preferred, works
-    over SOCKS5) and `...-sessid-<name>-ttl-30`; the old sticky part is replaced by
-    `-sid-<random hex>` on every call so each solve gets a new exit IP."""
+    ipfoxy semantics (tested 2026-12-23): `-sessid-<name>-ttl-NN` pins the exit IP for
+    NN minutes (same name -> same IP), while `-sid-<name>` rotates on every request.
+    We therefore replace any existing `-sid-`/`-sessid-` segment with
+    `-sessid-<random hex>-ttl-30` so the browser and the ipify geoip lookup share one IP."""
     if not PROXY:
         return None, None
     p = urlparse(PROXY)
@@ -67,7 +70,7 @@ def _fresh_proxy_and_ip():
         if marker in user:
             user = user.split(marker)[0]
             break
-    user = user + "-sid-" + secrets.token_hex(4)
+    user = user + "-sessid-" + secrets.token_hex(4) + "-ttl-30"
     port = p.port or 1080
     pw = {"server": f"socks5://{p.hostname}:{port}", "username": user, "password": pwd}
     ip = None

@@ -13,7 +13,8 @@ exit IP** per account.
 
 - Same host exposes HTTP on one port (e.g. 7000) and SOCKS5 on another
   (e.g. 7001). The HTTP port timed out for the target site; **SOCKS5 worked**.
-- Sticky sessions: append `-sid-<id>` to the username. One provider rejected
+- Sticky sessions: append `-sid-<id>` to the username (provider-specific — see the ipfoxy
+  cheat-sheet below: there sticky is `-sessid-<name>-ttl-30`, while `-sid-` rotates per request). One provider rejected
   hyphens inside `<id>` with `407 Proxy Authentication Required` — normalize
   the session id to `[A-Za-z0-9]` (e.g. strip `-`/`_`).
 - Never hardcode proxy URLs/passwords in repo code. Use CLI/env (`PROXY`,
@@ -79,9 +80,11 @@ The username/password come from the user each time (env `PROXY`, `NANO_PROXY`,
   `gate-de.ipfoxy.io` — all on port **58688**, **HTTP and SOCKS5 on the same
   port** (so `http://user:pass@host:58688` and `socks5://...` both work).
 - Username format: `<account>` = rotating IP per request; sticky =
-  `<account>-sessid-<name>-ttl-30` (`ttl-30` = minutes). Over SOCKS5 the
-  `<account>-sid-<name>-ttl-30` form also works (tested 2026-12-23) and is what
-  the solver/template expects — it splits on `-sid-` to rotate the sid per solve. Geo targeting:
+  `<account>-sessid-<name>-ttl-30` (`ttl-30` = minutes) — the sticky form (same name → same
+  exit IP for the TTL; tested 2026-12-23 over HTTP and SOCKS5: 3 requests → same IP).
+  `<account>-sid-<name>` is NOT sticky: it rotates the exit IP on every request (3 requests
+  with one `-sid-` gave 3 different IPs) — use `-sid-` when you want a fresh IP per request,
+  `-sessid-<hex>-ttl-30` when you want one IP per solve/signup. Geo targeting:
   `<account>-cc-US-st-Florida-city-Miami`, or `-sessid-<name>-cc-us-...`.
 - Each new `sessid` = new exit IP; the same sessid sticks for the TTL (tested
   twice: same IP). Rotating requests got Mexico/Thailand in a row.
@@ -90,15 +93,15 @@ The username/password come from the user each time (env `PROXY`, `NANO_PROXY`,
   `sessid` (fresh IP) instead of retrying.
 - Budget is small for trials (e.g. 0.19 GB / 15 days): generate + polling
   and solver traffic eat it; image downloads are hundreds of KB each.
-- **Current solver proxy (2026-12-23):** `TS_PROXY=socks5h://customer-...-sid-tsbase-ttl-30:<pass>@gate-sg.ipfoxy.io:58688`
-  on the VPS :8080 service. `-sid-<name>` works over SOCKS5 too and rotates the exit IP per
-  name (tested: two `-sid-` values → different ipify IPs). `_fresh_proxy()` in the service
-  splits on `-sid-` and appends `-sid-<random hex>` per solve (the `-ttl-30` suffix is
-  optional — solves worked without it). The same service exposes `/http_post` so a
-  Cloudflare Worker can send the signup `register` POST through a fresh ipfoxy exit IP
+- **Current solver proxy (2026-12-23):** `TS_PROXY=socks5h://customer-...-sessid-tsbase-ttl-30:<pass>@gate-sg.ipfoxy.io:58688`
+  on the VPS :8080 service. For a fresh exit IP per solve use a fresh sticky name
+  (`-sessid-<random hex>-ttl-30`) so the ipify geoip IP equals the browser exit IP; the
+  original `_fresh_proxy()` used `-sid-<hex>`, which rotates per request (the solve still
+  worked, but the geoip IP came from a different exit). The same service exposes `/http_post`
+  so a Cloudflare Worker can send the signup `register` POST through a fresh ipfoxy exit IP
   (Workers hit "Too many signup attempts" after ~2 accounts on their shared egress).
-- curl smoke test: `curl -x socks5h://customer-...-sid-x-ttl-30:<pass>@gate-sg.ipfoxy.io:58688 https://api.ipify.org`
-  (or `http://...-sessid-x-ttl-30:...` over HTTP — both work; the solver expects `-sid-`).
+- curl smoke test (sticky): `curl -x socks5h://customer-...-sessid-x-ttl-30:<pass>@gate-sg.ipfoxy.io:58688 https://api.ipify.org`
+  (same command twice → same IP; `http://` works too; swap `sessid` for `sid` to rotate per request).
 
 ### op.wtf (residential, proxy.op.wtf:58996)
 
@@ -114,9 +117,10 @@ The username/password come from the user each time (env `PROXY`, `NANO_PROXY`,
 - API test endpoint: `POST https://op.wtf/api/proxy-test` with header
   `x-api-key: <key>` and body `{"proxies":["http://res-any:<pass>@proxy.op.wtf:58996"]}`
   → `{alive, charged, dead, results:[{exit_ip, latency_ms, ok, status}]}`.
-- Works from the Termux device and the VPS; was the proxy for the protoface
-  full signup (signup → code → confirm → ensure → key → quota 50) and still
-  works when the VPS's aeon exchange is dead.
+- Historical: worked from the Termux device and the VPS and was the proxy for the
+  protoface full signup (signup → code → confirm → ensure → key → quota 50). Since the
+  2026-12-23 outage (and the phone's carrier network could not reach it either) treat it
+  as unreliable — health-check before use.
 - Rotating means each request (including Turnstile) has a different exit IP:
   for Turnstile use the sticky form (`sid-<name>`).
 - **Live bridge-pool measurements (2026-12-21/22):** the `opencode-bridge`
