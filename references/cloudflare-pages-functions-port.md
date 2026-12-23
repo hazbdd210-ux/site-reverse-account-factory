@@ -87,3 +87,46 @@ When the user wants the account/generation flow as a hosted API (e.g.
    show the user the link/code immediately.
 4. `wrangler pages functions build --outfile /tmp/x.js` permission denied on
    Termux → write into the project (e.g. `build/x.js`).
+
+## Wrangler auth on Termux / non-TTY shells (2026-12-23)
+
+- `wrangler pages deploy` from a non-interactive shell (background task, pipe) can fail with
+  `In a non-interactive environment, it's necessary to set CLOUDFLARE_API_TOKEN` even though
+  `~/.config/.wrangler/config/default.toml` has a valid OAuth/refresh token.
+- It may also **auto-create an empty `~/.wrangler/`**, which then shadows the real config dir
+  (wrangler 4.x treats any existing `~/.wrangler` as legacy global config → auth fails).
+  Fix: `rm -rf ~/.wrangler` and run the deploy under a pseudo-TTY:
+  ```bash
+  env -u CLOUDFLARE_API_TOKEN -u CLOUDFLARE_ACCOUNT_ID \
+    script -q -e -c "wrangler pages deploy public --project-name=<p> --commit-dirty=true" /dev/null
+  ```
+- Do **not** export an old `CLOUDFLARE_API_TOKEN` from a `.env` file: expired OAuth tokens give
+  `Invalid access token [code: 9109]`. Let wrangler use `~/.config/.wrangler` (it refreshes
+  the token itself).
+- Also avoid `set -a; . ~/.env` when the file has placeholder lines with spaces
+  (e.g. `KEY=name: ...`), it errors; read values with python instead.
+
+## Workers fetch gotchas found in production
+
+- **Redirect + Cookie → 400 `RequestHeaderSectionTooLarge`**: when proxying a file endpoint
+  that 302s to presigned S3, `fetch()` forwards the (large) Cookie header to S3 → S3 rejects.
+  Follow redirects manually (`redirect: 'manual'`), keep the Cookie only while the target is
+  the app origin, drop it when the Location host is off-origin.
+- **Cloudflare WAF blocks bare Python clients**: `Python-urllib/3.x` gets HTTP 403 on
+  `*.pages.dev`. Use a browser-like `User-Agent` in test scripts (curl `-A`, urllib header).
+- **Never return stored credentials**: KV task records may keep the account password/session
+  cookies so a later poll can re-login; strip them (`const {password, cookies, ...pub} = task`)
+  before JSON responses. Do the same in the list endpoint.
+- **Force a fresh account**: a `new_account: true` flag in the task body must bypass the
+  env/KV account lookup in `resolveStudioAccount` (check it before env), or it silently
+  reuses the default account.
+- **Cloudflare egress is shared** → per-IP signup limits hit after ~2 accounts; route only
+  the `register` POST through a proxy helper on the VPS (`/http_post`, see
+  `turnstile-remote-solver.md`). Workers cannot use proxies directly.
+- **OTP from temp inboxes**: snapshot existing message ids BEFORE register and ignore them
+  afterwards (shared/dot-gmail inboxes can hold older codes); extract every 6-digit candidate
+  (keyword-adjacent first, then all) and try `POST /api/auth/confirm` until it succeeds —
+  verification HTML often contains other 6-digit numbers. Failures seen:
+  `confirm failed: That confirmation code is incorrect.`
+- Long blocking Worker requests do work: a full signup (solver ~15s + OTP wait + confirm +
+  login + ensure + key) completed inside one Worker request in ~30s.

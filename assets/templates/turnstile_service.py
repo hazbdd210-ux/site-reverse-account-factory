@@ -1,11 +1,18 @@
 #!/usr/bin/env python3
 """Self-hosted Turnstile token service (FastAPI + Camoufox sync).
 
-POST /turnstile   header X-API-Key   {"url": "...", "sitekey": "..."}
+POST /turnstile   header X-API-Key   {"url": "...", "sitekey": "...", "action": "signup"?}
     url only          -> generic: open the real page (needs a CloudflareSolver
                          module next to this file, e.g. main.py from the solver repo)
     url + sitekey     -> explicit render: serve our HTML under the target origin,
-                         poll window.turnstileToken, click the checkbox
+                         poll the cf-turnstile-response DOM input (NOT window.turnstileToken - isolated world), click the checkbox
+                         + optional "action": MUST match the widget's action on the real
+                         page (e.g. protoface uses action:"signup"; a token without it is
+                         rejected: "Please complete the signup verification and try again.")
+POST /http_post   header X-API-Key   {"url":"https://app.protoface.com/api/...","headers":{...},"body":"<json string>"}
+                  -> forwards a JSON POST through a FRESH ipfoxy/socks5 exit IP (curl). Used by
+                     Cloudflare Workers (which cannot use proxies) for signup/register when the
+                     site rate-limits the shared Cloudflare egress IP.
 GET  /health      -> {"ok": true, "warm": true, "pool": 2}
 
 Run:  TS_API_KEY=... TS_PROXY=http://user:pass@host:port xvfb-run -a python ts_service.py
@@ -21,9 +28,11 @@ Env:
 """
 import os
 import random
+import secrets
+import subprocess
 import time
 import asyncio
-from urllib.parse import urlparse
+from urllib.parse import urlparse, quote, unquote
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from pydantic import BaseModel
@@ -36,6 +45,31 @@ POOL = int(os.getenv("TS_POOL", "2"))
 app = FastAPI()
 _generic_solver = None
 _attempts_by_ip = {}
+
+
+def _fresh_proxy_and_ip():
+    """Playwright proxy dict over SOCKS5 with a FRESH -sid- (new exit IP per solve)
+    + the exit IP (fetched via ipify through the same proxy) for Camoufox geoip."""
+    if not PROXY:
+        return None, None
+    p = urlparse(PROXY)
+    user = unquote(p.username or "")
+    pwd = unquote(p.password or "")
+    if "-sid-" in user:
+        user = user.split("-sid-")[0] + "-sid-" + secrets.token_hex(4)
+    port = p.port or 1080
+    pw = {"server": f"socks5://{p.hostname}:{port}", "username": user, "password": pwd}
+    ip = None
+    try:
+        out = subprocess.run(
+            ["curl", "-s", "-m", "15", "-x",
+             f"socks5h://{quote(user, safe='')}:{quote(pwd, safe='')}@{p.hostname}:{port}",
+             "https://api.ipify.org"],
+            capture_output=True, timeout=25)
+        ip = (out.stdout or b"").decode().strip() or None
+    except Exception:
+        ip = None
+    return pw, ip
 
 
 def _proxy_dict(url):
@@ -86,6 +120,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         try {
           window.turnstile.render('#cf-widget', {
             sitekey: 'SITEKEY_PLACEHOLDER',
+            ACTION_LINE
             callback: window.onTurnstileSuccess,
             'error-callback': function(code) { window.turnstileError = String(code || 'unknown'); },
             'expired-callback': function() { window.turnstileToken = null; },
@@ -108,7 +143,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 </html>"""
 
 
-def solve_explicit_sync(url: str, sitekey: str, max_attempts: int = 60, click_delay: float = 0.6):
+def solve_explicit_sync(url: str, sitekey: str, max_attempts: int = 60, click_delay: float = 0.6, action: str | None = None):
     """Sync Camoufox: explicit-render widget under target origin + checkbox click.
 
     This was the only path that worked reliably: an async/threaded port inside a
@@ -120,8 +155,11 @@ def solve_explicit_sync(url: str, sitekey: str, max_attempts: int = 60, click_de
     origin = f"{u.scheme}://{u.netloc}"
     url_slash = origin + "/"
     html = HTML_TEMPLATE.replace("SITEKEY_PLACEHOLDER", sitekey)
-    kw = {"headless": False, "os": ["windows"], "locale": "en-US", "geoip": False}
-    pw = _proxy_dict(PROXY)
+    # "action" must match the real page's turnstile.render({sitekey, action}) - grep the bundle
+    html = html.replace("ACTION_LINE", ("action: %s," % __import__("json").dumps(str(action))) if action else "")
+    pw, exit_ip = _fresh_proxy_and_ip()
+    kw = {"headless": False, "os": ["windows"], "locale": "en-US",
+          "geoip": (exit_ip or False), "canvas_noise": False}
     if pw:
         kw["proxy"] = pw
 
@@ -138,7 +176,12 @@ def solve_explicit_sync(url: str, sitekey: str, max_attempts: int = 60, click_de
             clicks = 0
             for attempt in range(max_attempts):
                 try:
-                    token = page.evaluate("() => window.turnstileToken || ''")
+                    # NOTE: page.evaluate runs in an ISOLATED world in Camoufox ->
+                    # window.turnstileToken is undefined there. Read the DOM input
+                    # that the callback fills (DOM is shared across worlds).
+                    token = page.evaluate(
+                        "() => { const el = document.querySelector('input[name=cf-turnstile-response], textarea[name=cf-turnstile-response]');"
+                        " return (el && (el.value || el.textContent)) || ''; }")
                 except Exception:
                     token = None
                 if token and len(token) > 20:
@@ -183,6 +226,11 @@ async def _startup():
         _generic_solver = CloudflareSolver(
             challenge_type="turnstile", headless=False, proxy=PROXY,
             pool_size=POOL, sleep_time=1, timeout=90, debug=False)
+        # CloudflareSolver only starts its BrowserPool inside __aenter__; without this
+        # every generic solve raises "BrowserPool is not started; use 'async with BrowserPool(...)'".
+        # (If main.py is yours, also add canvas_noise=False in its _browser_kwargs.)
+        if hasattr(_generic_solver, "_ensure_pool"):
+            await _generic_solver._ensure_pool()
         print("generic solver ready, pool", POOL, flush=True)
     except Exception as exc:  # explicit mode still works without main.py
         print("generic solver unavailable (%s); explicit mode only" % exc, flush=True)
@@ -205,6 +253,7 @@ def _check(request: Request, x_api_key: str):
 class Req(BaseModel):
     url: str
     sitekey: str | None = None
+    action: str | None = None
 
 
 @app.post("/turnstile")
@@ -213,21 +262,77 @@ async def turnstile(req: Req, request: Request, x_api_key: str = Header(default=
     t0 = time.time()
     if req.sitekey:
         err = None
+        attempts = 0
+        token = None
         try:
-            token = await asyncio.to_thread(solve_explicit_sync, req.url, req.sitekey)
+            for _ in range(2):
+                attempts += 1
+                token = await asyncio.to_thread(solve_explicit_sync, req.url, req.sitekey, 60, 0.6, req.action)
+                if token:
+                    break
         except Exception as exc:
-            token, err = None, str(exc)
+            err = str(exc)
         return {"url": req.url, "ok": bool(token), "token": token,
-                "elapsed_ms": int((time.time() - t0) * 1000), "attempts": 1, "error": err}
+                "elapsed_ms": int((time.time() - t0) * 1000), "attempts": attempts, "error": err}
     if _generic_solver is None:
         return {"url": req.url, "ok": False, "token": None,
                 "error": "generic solver not loaded; pass sitekey",
                 "elapsed_ms": int((time.time() - t0) * 1000), "attempts": 0}
+    if getattr(_generic_solver, "pool", None) is None and hasattr(_generic_solver, "_ensure_pool"):
+        await _generic_solver._ensure_pool()
     rep = await _generic_solver.solve_report(req.url)
     res = rep.result
     return {"url": req.url, "ok": bool(res and getattr(res, "token", None)),
             "token": getattr(res, "token", None) if res else None,
             "elapsed_ms": int((time.time() - t0) * 1000), "attempts": rep.attempts, "error": rep.error}
+
+
+FORWARD_HOSTS = [h.strip() for h in os.getenv("TS_FORWARD_HOSTS", "app.protoface.com").split(",") if h.strip()]
+
+
+class HttpPostReq(BaseModel):
+    url: str
+    headers: dict | None = None
+    body: str | None = None
+
+
+@app.post("/http_post")
+async def http_post(req: HttpPostReq, request: Request, x_api_key: str = Header(default="")):
+    """Forward a JSON POST through a FRESH socks5/ipfoxy exit IP (curl).
+
+    Cloudflare Workers cannot use proxies, so their signup/register requests come from
+    shared Cloudflare egress IPs that quickly hit per-IP signup rate limits
+    ("Too many signup attempts. Please wait and try again later."). Call this from the
+    Worker and only the register call leaves from a fresh residential IP.
+    """
+    _check(request, x_api_key)
+    u = urlparse(req.url)
+    if u.scheme != "https" or u.hostname not in FORWARD_HOSTS:
+        raise HTTPException(status_code=400, detail="host not allowed")
+    pw, _exit_ip = _fresh_proxy_and_ip()
+    if not pw:
+        raise HTTPException(status_code=500, detail="no proxy configured")
+    user, pwd = pw.get("username", ""), pw.get("password", "")
+    port = int((pw.get("server") or ":1080").rsplit(":", 1)[-1])
+    host = (pw.get("server") or "").split("://", 1)[-1].rsplit(":", 1)[0]
+    socks_url = f"socks5h://{quote(user, safe='')}:{quote(pwd, safe='')}@{host}:{port}"
+    ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+          "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
+    cmd = ["curl", "-sS", "-m", "45", "-x", socks_url, "-X", "POST", req.url, "-A", ua,
+           "-H", "Content-Type: application/json", "-w", "\n%{http_code}"]
+    for k, v in (req.headers or {}).items():
+        if str(k).lower() in ("content-type", "user-agent", "content-length", "host"):
+            continue
+        cmd += ["-H", "%s: %s" % (k, v)]
+    data = (req.body or "{}").encode("utf-8")
+    try:
+        out = subprocess.run(cmd + ["--data-binary", "@-"], input=data, capture_output=True, timeout=60)
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail="curl failed: %s" % exc)
+    raw = (out.stdout or b"").decode("utf-8", "replace")
+    body, _, code = raw.rpartition("\n")
+    return {"status": int(code) if code.isdigit() else 0, "body": body,
+            "stderr": (out.stderr or b"").decode("utf-8", "replace")[:200]}
 
 
 @app.get("/health")

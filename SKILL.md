@@ -266,6 +266,11 @@ defaults `accounts/` and `outputs/` next to itself.
 | TanStack Start app (`/_serverFn/<hash>`, `x-tss-serialized`) | Seroval JSON codec + server fn client (`references/tanstack-seroval-api.md`) |
 | Signup needs Turnstile but API runs on Worker/CI (no browser) | remote Turnstile solver over HTTP: `POST /turnstile {url, sitekey}` + `X-API-Key` (`references/turnstile-remote-solver.md`) |
 | User wants the client as a hosted API on Cloudflare | port to Pages Functions (JS): seroval codec, fetch, secrets, KV (`references/cloudflare-pages-functions-port.md`) |
+| Public API is billing-gated ("complete your first top-up") but the site has a web Studio / quick-create | Free accounts still generate on the Studio's own session-cookie routes (`/api/studio/quick-create/*`); reverse those (`references/protoface-studio-quick-create.md`) |
+| Free-tier outputs come out watermarked | `/api/billing` → `generations_watermarked: true`; official removal = one top-up per account (never fake billing); audio is often clean; look for non-watermarked alternative sources for images (`references/protoface-studio-quick-create.md` § Watermark) |
+| Signup rate-limited from Cloudflare Worker egress ("Too many signup attempts") | Route only the register POST through the solver VPS `/http_post` (fresh socks5 sid per call); Workers themselves cannot use proxies (`references/turnstile-remote-solver.md`) |
+| Explicit-render token rejected `challenge_failed` though the solver returned one | Widget `action` mismatch — grep the bundle for `turnstile.render({sitekey, action})` and send the same `action` (`references/turnstile-remote-solver.md`) |
+| Need to show generated media to the user | Upload to tmpfiles.org API, return page + `/dl/` links (`references/generated-media-hosting.md`) |
 | Email+password signup, then API key / provision step | `POST /api/account/ensure` before `POST /api/keys` (`references/post-signup-provisioning-and-keys.md`) |
 | No public register | Report and stop; do not invent |
 | Claude Code / Anthropic client on OpenCode free models (deepseek 1M, :5052) | Local Bun bridge `opencode-bridge`; UA `opencode/latest/3.0.0/cli`, 8 MB byte cap, 1,048,576 ctx (`references/opencode-bridge.md`) |
@@ -289,6 +294,8 @@ defaults `accounts/` and `outputs/` next to itself.
 - Read `references/turnstile-remote-solver.md` when Turnstile must be solved by a remote browser service (VPS) or from a Cloudflare Worker.
 - Read `references/emailnator-full-client.md` for the full Emailnator client (domain/alias types, CAPTCHA/locked rows, CLI).
 - Read `references/post-signup-provisioning-and-keys.md` for email+password signup → confirm → login → ensure → API key → media API (protoface).
+- Read `references/protoface-studio-quick-create.md` for the protoface Studio `/create` flow (session-cookie media generation on free credits, bypasses the API-key billing gate; Python client + Worker `/api/studio/*`).
+- Read `references/generated-media-hosting.md` for uploading generated images/videos/audio to tmpfiles.org (API, direct `/dl/` links, expiry) to share with the user.
 - Read `references/cloudflare-pages-functions-port.md` for porting a Python creator/client to Cloudflare Pages Functions + deploying from Termux.
 - Read `references/lessons-from-projects.md` for pitfalls already solved on real sites.
 - Copy patterns from `assets/templates/` when generating new files (`turnstile_service.py` = ready FastAPI remote Turnstile service template).

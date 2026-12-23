@@ -6,13 +6,17 @@ separate cheap VPS.
 
 ## Service contract
 
-`POST /turnstile`  header `X-API-Key: <key>`  body `{"url": "...", "sitekey": "..."}`
+`POST /turnstile`  header `X-API-Key: <key>`  body `{"url": "...", "sitekey": "...", "action": "signup"?}`
 
 - `url` only → generic flow (`CloudflareSolver.solve_report(url)`): navigate the
   real page, look for `cf_clearance` cookie or an `input[name=cf-turnstile-response]`.
 - `url` + `sitekey` → **explicit render** flow: serve our own HTML under the
   target origin (see below), the site itself does not need to show a widget.
+- optional `action` → passed to `turnstile.render({sitekey, action})` in our HTML.
+  It MUST match the action the real page uses (see "action" section below).
 - Response: `{"url", "ok": bool, "token": "..."|null, "elapsed_ms", "attempts", "error"}`
+- `POST /http_post` `{"url","headers","body"}` → forwards a JSON POST through a fresh
+  socks5 exit IP (for Workers; see "/http_post" section below).
 - `GET /health` → `{"ok": true, "warm": true, "pool": 2}` (warm = browsers pre-launched).
 
 Ready-to-use service: `assets/templates/turnstile_service.py` (FastAPI + sync Camoufox
@@ -92,9 +96,37 @@ for frame in page.frames:
   context was lost`, `Blocked ... canvas data`, `Permissions Policy ...`. The
   real failures are `Ignored message from wrong origin` (route hijack) and
   `window.turnstileError` values.
-- Debug print `window.turnstileToken || window.turnstileError`, and screenshot
-  after ~15s: the widget showing "Verify you are human" but no token = need the
-  click loop / new IP.
+- **Camoufox `page.evaluate` runs in an ISOLATED world**: page JS globals
+  (`window.turnstileToken`, custom `window.turnstileEvents`) are undefined there,
+  even after the widget shows green "Success!" for minutes. The DOM is shared, so
+  the explicit-render callback must write the token into an
+  `<input name="cf-turnstile-response">` element and you read it with
+  `page.evaluate("() => document.querySelector('input[name=cf-turnstile-response]')?.value || ''")`
+  (or `page.evaluate("mw: () => window.turnstileToken")` — Camoufox main-world prefix).
+  Symptom of this bug: screenshot shows "Success!" but every poll returns ''.
+  Always screenshot at the end of a failed solve — if it shows Success, the token
+  was there and the read path is wrong.
+
+## Turnstile error 600010 ("bot behavior detected") — LeakWarning fixes
+
+Cloudflare error `600*` = generic challenge failure / bot behavior detected
+(handled by the widget `error-callback`; console shows `[Cloudflare Turnstile] Error: 600010.`).
+The widget clicks → "Verifying..." → resets to unchecked. Even Cloudflare's
+always-pass test sitekey `3x00000000000000000000FF` fails → environment, not site.
+Camoufox prints LeakWarnings for each tell; fix them all:
+
+| LeakWarning | Fix |
+|---|---|
+| `no system FFmpeg (libavcodec) … Windows Firefox never does` | `apt-get install -y libavcodec62` (Ubuntu 26.04 name; `libavcodec60` on older) |
+| `An HTTP proxy carries no UDP … Use a SOCKS5 proxy` | proxy `{"server": "socks5://host:port", "username": …, "password": …}` (op.wtf/ipfoxy same port speak socks5; same sid = same exit IP) |
+| `you are using a proxy … pass geoip=True` | Camoufox `geoip="<exit ip>"` (get IP first: `curl -x socks5h://… https://api.ipify.org`; `geoip=True` does ipecho.net lookup which times out → InvalidIP) |
+| `Canvas and WebGL readback return random data` | `canvas_noise=False` |
+| (`Disabling Cross-Origin-Opener-Policy … can potentially be detected`) | `disable_coop=True` is optional; was not required |
+
+Also: per-solve fresh sticky `-sid-` (burnt IPs never emit a token) and the
+isolated-world token read above. After these, token came in ~6.5 s (len ~688).
+The LeakWarning text is in `camoucore/camoucat/warnings.yml` inside the venv —
+read it when a new warning appears.
 
 ## Reaching the solver from Cloudflare Workers/Pages Functions
 
@@ -148,3 +180,83 @@ WantedBy=multi-user.target
 Install: `pip install fastapi uvicorn pydantic camoufox[geoip]` (venv `/opt/ts-venv`).
 Smoke: `curl -s -X POST http://<vps>:8080/turnstile -H 'content-type: application/json' -H 'X-API-Key: <key>' -d '{"url":"https://target.tld/","sitekey":"0x..."}'`
 Expect `ok:true` with a ~500-800 char token in 12-20s.
+
+## Explicit render must match the widget's `action` (+ options) — protoface 2026-12-23
+
+Symptom: the solver returns a token (17s) but the site rejects it:
+`{"error":"Please complete the signup verification and try again.","code":"challenge_failed"}`.
+
+Cause: the real page calls `turnstile.render(el, {sitekey, action: o, ...})` with a
+non-default `action` (protoface signup: `action: "signup"`, found in the signup bundle
+`4503-*.js`: `function(e){let{siteKey:t,...,action:o="signup"}=e ... turnstile.render(c.current,{sitekey:t,action:o,...})}`).
+Cloudflare's siteverify returns the `action` and the site checks it; a token solved
+without the action is invalid.
+
+Fix: add `action` to the solver request and inject it in the explicit HTML:
+```json
+{"url": "https://app.protoface.com/signup", "sitekey": "0x4AAAAAAEOWhL3JrAJGdgpI", "action": "signup"}
+```
+```python
+html = html.replace("ACTION_LINE", ("action: %s," % json.dumps(action)) if action else "")
+```
+How to find the action: grep the site's JS chunks for `turnstile.render` / `action:` near
+`sitekey`; or download the signup chunk and read the component props.
+
+Also send the same extra fields the real form sends (from the same bundle) — some sites
+validate them: protoface register body is
+`{email, password, legalAccepted:true, displayedTermsVersion:"2026-12-04", eventId:<uuid>, turnstileToken}`
+(success response is `{"confirmed":false}`, not `{ok:true}`).
+
+## Generic flow: pool startup, React-state tokens, canvas_noise
+
+- `BrowserPool is not started; use 'async with BrowserPool(...)'`: `CloudflareSolver`
+  (main.py) starts its pool only in `__aenter__`/`_ensure_pool()`. Calling
+  `solver.solve_report(url)` on a solver created in startup without entering it raises
+  this on every request. Fix: `await solver._ensure_pool()` in the FastAPI startup
+  (and again before `solve_report` if `solver.pool is None`).
+- `_browser_kwargs` in main.py should pass `canvas_noise=False` (otherwise LeakWarning
+  bot tells; the pool launch code drops unknown keys if the constructor has no `**kwargs`).
+- Generic flow cannot read a token that the site keeps in React state: protoface's
+  signup page uses `turnstile.render(el, {callback: onTokenChange})` and never writes
+  `input[name=cf-turnstile-response]` into the DOM → `CloudflareSolver._check_token`
+  never finds a token (generic solve times out at 90s even with a good proxy).
+  Use explicit render (+ the right action) for such sites.
+
+## Proxy health: op.wtf can go down — check before blaming the solver
+
+2026-12-23: every explicit attempt took 150s+ and returned no token; generic timed out.
+Root cause was the proxy in `TS_PROXY` (`proxy.op.wtf:58996`): `curl -x socks5h://...ipify`
+and `challenges.cloudflare.com` both timed out. ipfoxy worked fine and the solve returned
+a token in 14-17s again.
+
+Health check from the VPS:
+```bash
+curl -s -m 12 -x "socks5h://USER-siddummy:PASS@gate-sg.ipfoxy.io:58688" https://api.ipify.org
+curl -s -m 15 -o /dev/null -w '%{http_code} %{time_total}s\n' -x "socks5h://..." https://challenges.cloudflare.com/turnstile/v0/api.js
+```
+ipfoxy socks5 accepts the same sticky username pattern as http and rotates on `-sid-`:
+`socks5h://customer-<id>-sid-<name>-ttl-30:<pass>@gate-sg.ipfoxy.io:58688` (each new
+name → new exit IP). Switch `TS_PROXY` in the systemd unit and restart.
+Note: inline `Environment=TS_PROXY=...` in the unit overrides `EnvironmentFile` — edit
+the unit itself.
+
+## /http_post — forward a JSON POST through a fresh exit IP (Workers signup rate limit)
+
+Cloudflare Workers cannot use proxies. When the target rate-limits signup per IP
+(protoface: after ~2 accounts from Cloudflare egress → HTTP 400
+`"Too many signup attempts. Please wait and try again later."`, code `signup_rate_limited`),
+have the Worker call the solver VPS instead for the `register` call only:
+
+```
+POST {TURNSTILE_SOLVER_URL}/http_post   X-API-Key: <key>
+{"url":"https://app.protoface.com/api/auth/register",
+ "headers":{"Origin":"https://app.protoface.com","Referer":"https://app.protoface.com/signup"},
+ "body":"<JSON string>"}
+→ {"status": 200, "body": "{\"confirmed\":false}", "stderr": ""}
+```
+
+Implementation (see template): allowlist host (`TS_FORWARD_HOSTS`, default
+`app.protoface.com`), build a fresh `socks5h://...-sid-<random>` from TS_PROXY, run
+`curl -x <socks> -X POST ... --data-binary @-`, return `{status, body}`. The token was
+solved via ipfoxy with another sid (different IP) and was still accepted — siteverify
+does not bind the token to the solving IP.

@@ -1,0 +1,212 @@
+# Protoface Studio `/create` (quick-create) — session-based media generation on free credits
+
+Reversed 2026-12-23 from `https://app.protoface.com/create` (Next.js bundle
+`9779-*.js`) + live tests. Project: `~/protoface-auto-accounts/protoface_studio.py`
+(Python client) and `~/protoface-api` (Cloudflare Pages Worker: `/api/studio/*`).
+Docs: `~/docs/03-protoface.md` (sections "Studio /create" and "أمر واحد").
+
+## Why it matters
+
+The API-key flow (`api.protoface.com`, Bearer `sk_live_...`) is gated: a fresh free
+account gets a key but `/v1/run/*` fails with
+"Complete your first credit top-up or paid subscription payment…".
+The Studio flow authenticates with the **NextAuth session cookie** (email+password
+login, same as signup) and is **not gated** — a free account (50 credits/month,
+`included_credits: 50`) generates images, video, speech, music, 3D on `/create`.
+Pattern to remember: when a site gates its public API by billing but has a
+first-party web Studio, reverse the Studio's own `/api/studio/*` routes.
+
+## Endpoints (all on app.protoface.com, cookie session)
+
+```
+GET   /api/auth/csrf -> POST /api/auth/callback/credentials (form) -> GET /api/auth/session
+GET   /api/billing                                        -> plan, balance_credits, generations_watermarked, ...
+GET   /api/studio/quick-create/catalog                    -> {revision, types, defaults, models[514]}
+POST  /api/studio/quick-create/quote    {model, operation, fields}
+POST  /api/studio/assets                multipart: modality + file -> {id:"asset_...", status:"ready", download_url}
+POST  /api/studio/quick-create/submit   {model, operation, fields, require_unlimited?}  + Idempotency-Key: <uuid>
+GET   /api/studio/quick-create/feed/<run_id>              -> queued|running|completed|failed
+GET   /api/studio/quick-create/feed?limit=24&type=&search=&starting_after=&include_archived=
+PATCH /api/studio/quick-create/feed/<run_id>  {archived:bool}
+GET   /api/studio/assets/<asset_id>/content?disposition=inline   -> file bytes (302 to S3)
+GET   /api/studio/voices · /api/studio/promotion-status · /api/avatars?scope=org&limit=100&order=asc
+```
+
+Headers for `/api/studio/*`: `Origin: https://app.protoface.com`,
+`Referer: https://app.protoface.com/create`, `Content-Type: application/json`
+(multipart for upload). Submit **requires** `Idempotency-Key` (uuid).
+
+## Catalog shape
+
+- `types`: video, avatar, image, audio, 3d. `defaults`: video=`google/gemini-omni-1.2-flash`,
+  avatar=`meituan/longcat-avatar-1.5`, image=`google/nano-banana-3`,
+  audio=`elevenlabs/eleven-v3`, 3d=`tripo3d/h3.5`.
+- model: `{id, display_name, type, types, available, tags, operations[]}`
+- operation: `{id, tab_label, output_modality, inputs[], params[], pricing{from_credits, minimum_credits, from_unit, meter, grid_params}}`
+  - input: `{name, role, required, modalities[], control{kind: textarea|multi-uploader|uploader|...}, max_count?}`
+    - `role:"prompt"` → the field name in `fields` is `input.name` (`prompt` usually, `text` for TTS).
+    - image edit: `{name:"images", role:"source-images", control.kind:"multi-uploader"}` → `fields.images = [asset_id,...]`.
+    - video: `first_frame`/`last_frame` (uploader), `video` (source-video, uploader), `images`/`reference_images` (multi-uploader).
+  - param: `{name, default, required, schema, control{kind: select|chips|toggle|slider|seed|voice-picker, options[]}}`.
+    The UI sends **all non-null defaults** in `fields` on every submit (echoed back in `restore.fields`).
+- Ops seen: image.generate 127, image.edit 135, video.generate 100, video.animate 134, video.edit 60,
+  video.reference 22, video.extend 22, video.avatar 21, video.motion_control 14, video.upscale 9,
+  music.generate 21, speech.generate 9, audio.generate 4, 3d.generate 6, 3d.generate.from_image 9,
+  image.upscale 10, image.remove_background 6, … (514 models, revision `studio-catalog-2026-08-20.3`).
+
+### Pricing (credits; 1 credit = $0.01) — quoted live
+
+| model / op | params | credits | measured |
+|---|---|---|---|
+| google/nano-banana-3 image.generate | 1k 1:1 | 4 | ~15s → PNG |
+| google/nano-banana-3 image.edit | — | 4 | ~15s |
+| alibaba/z-image-turbo image.generate | 1:1 | 1 | ~9-15s |
+| alibaba/z-image-turbo image.edit | — | 1 | ~16s |
+| ideogram-ai/ideogram-v4.5 image.edit | 1024*1024 | 7 (from_credits says 1 — param-dependent) | ~30s |
+| elevenlabs/eleven-v3 speech.generate | text | 1 | ~12-20s → MP3 |
+| bytedance/seedance-v1-pro-fast video.generate | 480p/5s | 7 | ~48-62s → MP4 |
+| bytedance/seedance-v1-pro-fast video.generate | 720p/5s | 14 | — |
+| google/gemini-omni-1.2-flash video.generate | 720p/5s | 31 | ~65s → MP4 6.5MB |
+| google/gemini-omni-1.2-flash video.generate | 720p/8s | 50 | ~115s → MP4 10MB (8.04s) |
+| google/gemini-omni-1.2-flash video.generate | 360p/5s | 10 | — |
+| google/gemini-omni-1.2-flash video.generate | 720p/3s · 720p/10s · economy 720p/5s | 18 · 62 · 27 | — |
+| google/gemini-omni-1.2-flash video.edit | 720p · 360p · economy 720p (5s input) | 63 · 29 · 54 | 360p ~95s → 2.2MB |
+| music.generate | — | from 4 (minimax/music-02) | — |
+| 3d.generate | — | from 11 (tripo3d/h3.1) | — |
+| video.generate cheapest | 480p | from 3 (seedance-v1-pro-fast, pixverse-v6) | — |
+
+Omni ops: `video.generate` (prompt; params aspect_ratio 16:9|9:16, duration 3-15 default 5,
+economy_mode, resolution 360p|720p|1080p|4k default 720p), `video.animate` (image first-frame
++ prompt + optional last_image), `video.edit` (prompt + video uploader, params economy_mode,
+resolution), `video.reference` (prompt + images + reference_videos + aspect_ratio/duration/resolution).
+
+## Submit / poll / download
+
+- `quote` → `{estimated_credits, list_credits, maximum_reserved_credits, pricing_version, lines, request{method, path}}`
+- `submit` → feed item `{id:"run_...", source:"run", origin:"quick_create", type, status:"queued", model, operation}`
+- feed poll (completed) → `{status:"completed", progress:100, credits_charged, title, enhanced_prompt,
+  details:{files:[{role, modality, type:"asset", asset_id, content_url, content_type, file_name, file_size}],
+  kind, asset_id, content_url}, restore:{model, operation, fields},
+  preview:{thumbnail_asset_id, thumbnail_url}, expires_at}`
+- **Gotcha:** `content_url`/`thumbnail_url` are frontend routes
+  `/internal/app/studio/assets/<asset_id>/content` — they 404 on the API.
+  Download with `GET /api/studio/assets/<asset_id>/content?disposition=inline`
+  (302-redirects to a presigned S3 URL).
+- **Worker gotcha:** when proxying that content through a Cloudflare Worker, follow
+  the 302 manually (`redirect:'manual'`) and **drop the Cookie header** for the
+  S3 host — forwarding the large NextAuth cookie makes S3 return 400
+  `RequestHeaderSectionTooLarge`.
+- `POST /api/studio/assets` multipart (`modality=image|video|audio` + `file`) → `{id:"asset_...", object:"asset", modality, media_type, byte_size, status:"ready", download_url}`.
+- Field examples:
+  - nano-banana-3 generate: `{prompt, aspect_ratio:"1:1", resolution:"1k", background:"auto", output_format:"png", thinking_level:"medium", enable_web_search:false, enable_image_search:false}`
+  - nano-banana-3 edit: same + `images:["asset_..."]` (restore echoes a string for single asset)
+  - elevenlabs/eleven-v3 speech: `{text:"...", ...defaults}` (prompt input is named `text`)
+  - seedance-v1-pro-fast video: `{prompt, aspect_ratio:"16:9", camera_fixed:false, duration:5, economy_mode:false, resolution:"480p"}`
+  - omni video.generate: `{prompt, aspect_ratio:"16:9", duration:5, economy_mode:false, resolution:"720p"}`
+  - omni video.edit: `{prompt, video:"asset_...", economy_mode:false, resolution:"360p"}` (drop duration/aspect_ratio — not params of video.edit)
+- **Price params are validated on quote**: a bogus `images:"asset_x"` on video.edit → HTTP 422 from quote.
+
+## Watermark on the free plan (2026-12-23)
+
+- `GET /api/billing` → `"generations_watermarked": true` on the `free` plan.
+- Every visual generation on a free account gets a huge overlay: centered text
+  `"Free Protoface image. For evaluation only. Complete one top-up to permanently disable future watermarks."`,
+  a white diagonal band and tiled "PP" logos. The Studio notice says
+  `"Generations are watermarked and delayed. Complete a top up or obtain a plan to remove watermarks."`
+- Verified per modality: image.generate ✅watermarked · image.edit ✅watermarked (same overlay) ·
+  video.generate/edit ✅watermarked · **speech.generate (mp3): no watermark** — ID3 has only
+  `TSSE Lavf...`, duration matches the text, no extra audio/metadata.
+- Official removal: one top-up (any credits) or paid plan on that account →
+  `generations_watermarked: false` permanently **for that account only** (Stripe checkout;
+  credit = $0.01, `extra_credit_unit_micros: 10000`). Not achievable for free; do not try to
+  fake the billing state.
+- Free watermark-free **images**: the separate `nb3-api` (nanobanana3ai.cloud, image-only models)
+  produces clean images (verified visually). No free watermark-free video source in this stack.
+- The free plan is also throttled: `studio_generation_concurrency: 1`, generations "delayed".
+
+## Account creation for Studio (2026-12-23, live-verified)
+
+1. Email: Emailnator (`dotGmail`/domain types; `+tag` rejected). `GET /api/auth/signup-config` →
+   `{"enabled":true,"siteKey":"0x4AAAAAAEOWhL3JrAJGdgpI"}`.
+2. Turnstile: **explicit render with `action:"signup"`** (the signup bundle `4503-*.js` calls
+   `turnstile.render(el,{sitekey, action:o})`, `o` default `"signup"`). Solver request:
+   `{"url":"https://app.protoface.com/signup","sitekey":"0x4AAAAAAEOWhL3JrAJGdgpI","action":"signup"}`
+   → token in ~14-17s. Tokens without the action → `challenge_failed`
+   ("Please complete the signup verification and try again.").
+   The generic page-based solver does NOT work for protoface (token lives in React state, no
+   `input[name=cf-turnstile-response]` in the DOM → times out at 90s).
+3. Register: `POST /api/auth/register`
+   `{email, password, legalAccepted:true, displayedTermsVersion:"2026-12-04", eventId:<uuid>, turnstileToken}`
+   → HTTP 200 `{"confirmed":false}` (not `{ok:true}`).
+4. Verification mail "Verify your Protoface email" → 6-digit code → `POST /api/auth/confirm {email, code}`
+   → `{"confirmed":true}`. **OTP pitfall:** snapshot inbox message ids BEFORE register and ignore
+   them after (dot-gmail inboxes can contain older protoface codes) and try every 6-digit
+   candidate (keyword-adjacent first) until confirm succeeds — failure seen:
+   `confirm failed: That confirmation code is incorrect.`
+5. NextAuth login (`GET /api/auth/csrf` → `POST /api/auth/callback/credentials` form) →
+   `POST /api/account/ensure {}` → `{org_id}` → `POST /api/keys {"label":"auto"}` → `sk_live_...`
+   → `GET /api/billing` = **50 credits, plan free**.
+6. **Rate limit:** signup is per-IP: after ~2 accounts from the Cloudflare Worker egress →
+   HTTP 400 `{"error":"Too many signup attempts. Please wait and try again later.","code":"signup_rate_limited"}`.
+   Fix: route ONLY the `register` POST through the solver VPS `POST /http_post` (fresh ipfoxy
+   socks5 sid per call = new exit IP); confirm/login/ensure/keys stay on the Worker.
+
+## Hosted port (protoface-api Worker)
+
+`~/protoface-api`: `src/pf.js` (`PfSession`, `PfStudio`, `PfMedia`, `createPfAccount`,
+`solveTurnstile`, `registerViaHelper`), `src/studio.js` (account resolution, KV session cache
+`pfsess:<email>`, catalog cache, `buildFields`, `toAssetId`), and
+`functions/api/studio/{tasks,asset,balance,catalog}.js`:
+
+```
+GET  /api/studio/balance[?email=&password=]
+GET  /api/studio/catalog?type=image&model=&operation=[&full=1]
+POST /api/studio/tasks  {prompt|text, model?, operation?, kind?, params?, fields?, image|images?, video?, audio?,
+                         new_account?, account_email?, email?+password?, require_unlimited?, idempotency_key?}
+GET  /api/studio/tasks?id=<task_id>      -> completed: outputs[{url, download_url, asset_id, content_type, file_name, file_size}]
+GET  /api/studio/tasks                   -> list (compact: task_id, status, kind, model, operation, created_at, run_id, credits_charged)
+GET  /api/studio/asset?id=<task_id>&asset=<asset_id>|&index=0[&disposition=attachment]
+```
+
+- Account selection (`resolveStudioAccount`): body `email`+`password` → env
+  `PROTOFACE_STUDIO_EMAIL/PASSWORD` → env `PROTOFACE_ACCOUNT_*` → KV `pfacct:<email>` →
+  **`new_account: true` forces a fresh account** (must be checked BEFORE env; otherwise it is
+  ignored) → otherwise creates one. New accounts are stored in KV `pfacct:<email>`.
+- `image`/`images`/`video`/`audio` accept `asset_...`, a `data:` URL (base64) or an http(s) URL —
+  the Worker uploads them via `/api/studio/assets` and maps them to the op's uploader input
+  (`pickUploaderInput`: image → source-images/first-frame/reference-images/last-frame;
+  video → source-video/motion-video/reference-videos; audio → source-audio/reference-audios).
+- Hidden secrets: KV task records keep `email`, `password`, `cookies`, `fields` for re-login on
+  poll; strip `password`/`cookies` (`pub(task)`) in EVERY JSON response (get, list, completed).
+- Invalid model/operation → 400 `MODEL_NOT_FOUND`/`OPERATION_NOT_FOUND` before any credit is
+  spent, but a failed `pfstask` record is still created (credits_charged null).
+- Credits spent outside the Worker (Python client) never appear in the task list — so
+  `included_credits_used` can exceed the sum of visible tasks' `credits_charged`.
+- Worker task `source: "new-account"` in the POST response's `account` shows which account ran.
+
+## One-command (bash) — new account + job
+
+Video (Omni 720p/5s, 31 cr; tested → `omni.mp4`):
+```bash
+B=https://protoface-api.pages.dev; R=$(curl -sS -X POST $B/api/studio/tasks -H 'content-type: application/json' -d '{"new_account":true,"model":"google/gemini-omni-1.2-flash","prompt":"a red fox running through snow at sunrise, cinematic","resolution":"720p","duration":5}'); echo "$R"; ID=$(echo "$R" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("task_id",""))'); for i in $(seq 1 80); do P=$(curl -sS "$B/api/studio/tasks?id=$ID"); S=$(echo "$P"|python3 -c 'import sys,json;print(json.load(sys.stdin).get("status"))'); echo "$i $S"; [ "$S" = completed ] && break; [ "$S" = failed ] && { echo "$P"; break; }; sleep 5; done; U=$(echo "$P"|python3 -c 'import sys,json;print((json.load(sys.stdin).get("outputs") or [{}])[0].get("url",""))'); [ -n "$U" ] && curl -sS -o omni.mp4 "$B$U" && ls -la omni.mp4
+```
+Image (nano-banana-3 1k 1:1, 4 cr; tested → `image.png` 1.05MB): same with
+`-d '{"new_account":true,"model":"google/nano-banana-3","prompt":"...","aspect_ratio":"1:1","resolution":"1k"}'`
+and `sleep 4` / `seq 1 60` / output `image.png`.
+Video edit (Omni 360p, 29 cr; tested → `edited.mp4` 2.18MB): build the body in a file (a
+base64 video as a bash argument hits the 128KB per-arg limit):
+```bash
+B=https://protoface-api.pages.dev; python3 -c 'import base64,json,sys;print(json.dumps({"new_account":True,"model":"google/gemini-omni-1.2-flash","operation":"video.edit","prompt":"turn the video into a watercolor painting","resolution":"360p","video":"data:video/mp4;base64,"+base64.b64encode(open(sys.argv[1],"rb").read()).decode()}))' omni.mp4 > body.json; R=$(curl -sS -X POST $B/api/studio/tasks -H 'content-type: application/json' -d @body.json); echo "$R"; ID=$(echo "$R" | python3 -c 'import sys,json;print(json.load(sys.stdin).get("task_id",""))'); for i in $(seq 1 100); do P=$(curl -sS "$B/api/studio/tasks?id=$ID"); S=$(echo "$P"|python3 -c 'import sys,json;print(json.load(sys.stdin).get("status"))'); echo "$i $S"; [ "$S" = completed ] && break; [ "$S" = failed ] && { echo "$P"; break; }; sleep 5; done; U=$(echo "$P"|python3 -c 'import sys,json;print((json.load(sys.stdin).get("outputs") or [{}])[0].get("url",""))'); [ -n "$U" ] && curl -sS -o edited.mp4 "$B$U" && ls -la edited.mp4
+```
+- 720p/8s Omni = 50 credits = the whole new-account balance (tested → 9.99MB MP4, 8.04s).
+  Free-plan new account = 50 credits, so pick params to fit: 5s 720p = 31, 8s 360p ≈ 16,
+  economy 720p/5s = 27.
+- Each `new_account:true` run creates another account (50 cr each, monthly). Mind the signup
+  rate limit (handled by register via `/http_post`); a failed confirm aborts before any credit
+  is spent.
+
+## Python client (`~/protoface-auto-accounts/protoface_studio.py`)
+
+`StudioClient(email, password)` → `billing()/balance()/catalog()/operation()/quote()/upload()/
+download_asset()/list_feed()/archive()/voices()/generate_image()/edit_image()/generate_speech()/run()`,
+CLI `balance | catalog | quote | image | edit | speech | runs | get`.

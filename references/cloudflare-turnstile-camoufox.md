@@ -85,3 +85,16 @@ attempt: the token is bound to the browser IP/session and will be rejected.
   SOCKS5 endpoint works; prefer SOCKS5 via the local bridge.
 - Cache nothing across accounts when a fresh sticky IP is used; close the
   browser/context between accounts.
+- **Camoufox `page.evaluate` runs in an isolated world** — `window.turnstileToken`
+  (and any custom page JS global) reads as `undefined` even when the widget shows
+  green "Success!". Have the render callback write the token into an
+  `<input name="cf-turnstile-response">` element and read it from the DOM
+  (`document.querySelector('input[name=cf-turnstile-response]')?.value`), or use
+  `page.evaluate("mw: () => …")` (main-world prefix). Always look at the failure
+  screenshot: "Success!" + empty token = this read bug, not a challenge failure.
+- `[Cloudflare Turnstile] Error: 600010` = generic challenge failure / bot
+  behavior detected. Fix the Camoufox LeakWarnings (install libavcodec, use
+  SOCKS5 proxy, pass geoip=<exit ip>, canvas_noise=False) + fresh sticky sid
+  per solve — see `turnstile-remote-solver.md` "Turnstile error 600010".
+- The remote solver service (`ts_service.py`) on the VPS should give every solve
+  a fresh `-sid-` and read the token from the DOM input (see the same reference).
