@@ -54,30 +54,40 @@ _attempts_by_ip = {}
 
 
 def _fresh_proxy_and_ip():
-    """Playwright proxy dict over SOCKS5 with a FRESH sticky sessid (new exit IP per solve)
+    """Playwright proxy dict with a FRESH sticky sessid (new exit IP per solve)
     + the exit IP (fetched via ipify through the same proxy) for Camoufox geoip.
 
-    ipfoxy semantics (tested 2026-12-23): `-sessid-<name>-ttl-NN` pins the exit IP for
-    NN minutes (same name -> same IP), while `-sid-<name>` rotates on every request.
-    We therefore replace any existing `-sid-`/`-sessid-` segment with
-    `-sessid-<random hex>-ttl-30` so the browser and the ipify geoip lookup share one IP."""
+    The TS_PROXY scheme is preserved (`http`, `socks5`, `socks5h`; `socks5h` becomes
+    `socks5` for the browser, curl keeps `socks5h`). For ipfoxy usernames
+    (`customer-...`, tested 2026-12-23) `-sessid-<name>-ttl-NN` pins the exit IP for
+    NN minutes while `-sid-<name>` rotates per request, so any existing
+    `-sid-`/`-sessid-` segment is replaced with `-sessid-<random hex>-ttl-30` to keep
+    one fresh IP for the solve. Other proxies use the credentials exactly as given."""
     if not PROXY:
         return None, None
     p = urlparse(PROXY)
+    if p.scheme not in ("http", "https", "socks5", "socks5h") or not p.hostname:
+        raise ValueError("bad TS_PROXY (expected http:// or socks5h://user:pass@host:port)")
     user = unquote(p.username or "")
     pwd = unquote(p.password or "")
-    for marker in ("-sid-", "-sessid-"):
-        if marker in user:
-            user = user.split(marker)[0]
-            break
-    user = user + "-sessid-" + secrets.token_hex(4) + "-ttl-30"
-    port = p.port or 1080
-    pw = {"server": f"socks5://{p.hostname}:{port}", "username": user, "password": pwd}
+    port = p.port or (443 if p.scheme == "https" else 1080 if p.scheme.startswith("socks") else 80)
+    if user.startswith("customer-"):
+        for marker in ("-sid-", "-sessid-"):
+            if marker in user:
+                user = user.split(marker)[0]
+                break
+        user = user + "-sessid-" + secrets.token_hex(4) + "-ttl-30"
+    browser_scheme = "socks5" if p.scheme == "socks5h" else p.scheme
+    pw = {"server": f"{browser_scheme}://{p.hostname}:{port}"}
+    if user:
+        pw["username"] = user
+    if pwd:
+        pw["password"] = pwd
     ip = None
     try:
         out = subprocess.run(
             ["curl", "-s", "-m", "15", "-x",
-             f"socks5h://{quote(user, safe='')}:{quote(pwd, safe='')}@{p.hostname}:{port}",
+             f"{p.scheme}://{quote(user, safe='')}:{quote(pwd, safe='')}@{p.hostname}:{port}",
              "https://api.ipify.org"],
             capture_output=True, timeout=25)
         ip = (out.stdout or b"").decode().strip() or None
@@ -235,24 +245,36 @@ def solve_explicit_sync(url: str, sitekey: str, max_attempts: int = 60, click_de
 @app.on_event("startup")
 async def _startup():
     global _generic_solver
+    solver = None
     try:
         from main import CloudflareSolver  # optional generic page-based solver
-        _generic_solver = CloudflareSolver(
+        solver = CloudflareSolver(
             challenge_type="turnstile", headless=False, proxy=PROXY,
             pool_size=POOL, sleep_time=1, timeout=90, debug=False)
         # CloudflareSolver only starts its BrowserPool inside __aenter__; without this
         # every generic solve raises "BrowserPool is not started; use 'async with BrowserPool(...)'".
-        # (If main.py is yours, also add canvas_noise=False in its _browser_kwargs.)
-        if hasattr(_generic_solver, "_ensure_pool"):
-            await _generic_solver._ensure_pool()
+        if hasattr(solver, "_ensure_pool"):
+            await solver._ensure_pool()
+        _generic_solver = solver  # only assigned after the pool started successfully
         print("generic solver ready, pool", POOL, flush=True)
     except Exception as exc:  # explicit mode still works without main.py
+        _generic_solver = None
+        if solver is not None:
+            try:
+                await solver.close()
+            except Exception:
+                pass
         print("generic solver unavailable (%s); explicit mode only" % exc, flush=True)
 
 
+PLACEHOLDER_KEYS = {"", "change-me-to-a-long-random-string"}
+
+
 def _check(request: Request, x_api_key: str):
-    """X-API-Key auth + simple per-IP rate limit (30/min)."""
-    if KEY and x_api_key != KEY:
+    """X-API-Key auth (fail-closed) + simple per-IP rate limit (30/min)."""
+    if KEY in PLACEHOLDER_KEYS:
+        raise HTTPException(status_code=503, detail="TS_API_KEY is not configured on the server")
+    if not secrets.compare_digest(x_api_key or "", KEY):
         raise HTTPException(status_code=401, detail="bad or missing X-API-Key")
     ip = request.client.host if request.client else "?"
     now = time.time()
@@ -278,14 +300,16 @@ async def turnstile(req: Req, request: Request, x_api_key: str = Header(default=
         err = None
         attempts = 0
         token = None
-        try:
-            for _ in range(2):
-                attempts += 1
+        for _ in range(2):
+            attempts += 1
+            try:
                 token = await asyncio.to_thread(solve_explicit_sync, req.url, req.sitekey, 60, 0.6, req.action)
-                if token:
-                    break
-        except Exception as exc:
-            err = str(exc)
+            except Exception as exc:
+                err = str(exc)
+                token = None
+            if token:
+                err = None
+                break
         return {"url": req.url, "ok": bool(token), "token": token,
                 "elapsed_ms": int((time.time() - t0) * 1000), "attempts": attempts, "error": err}
     if _generic_solver is None:

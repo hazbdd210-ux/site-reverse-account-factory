@@ -191,13 +191,12 @@ Description=Warm Turnstile token service
 After=network-online.target
 
 [Service]
-EnvironmentFile=-/root/ts.env            # TS_API_KEY=...
-Environment=TS_PROXY=socks5h://customer-...-sessid-tsbase-ttl-30:<pass>@gate-sg.ipfoxy.io:58688
-Environment=TS_PORT=8080
+# Secrets live here (chmod 600): TS_API_KEY=..., TS_PROXY=socks5h://user:pass@gate-sg.ipfoxy.io:58688,
+# TS_PORT=8080, TS_POOL=2, TS_FORWARD_HOSTS=app.protoface.com
+# Do NOT put TS_PROXY inline: an inline Environment= overrides EnvironmentFile.
+EnvironmentFile=/root/ts.env
 WorkingDirectory=/opt/ts
-ExecStart=/usr/bin/xvfb-run -a /opt/ts-venv/bin/python -m uvicorn ts_service:app --host 0.0.0.0 --port 8080
-# NOTE: the shipped template is assets/templates/turnstile_service.py — either copy it to
-# /opt/ts/ts_service.py or use `turnstile_service:app` in ExecStart.
+ExecStart=/bin/sh -c 'exec /usr/bin/xvfb-run -a /opt/ts-venv/bin/python -m uvicorn ts_service:app --host 0.0.0.0 --port ${TS_PORT:-8080}'
 Restart=always
 RestartSec=5
 
@@ -205,7 +204,12 @@ RestartSec=5
 WantedBy=multi-user.target
 ```
 
-Install: `pip install fastapi uvicorn pydantic camoufox[geoip]` (venv `/opt/ts-venv`).
+(Full files: `assets/templates/turnstile.service`, `ts.env.example`, `turnstile_service.py`,
+`requirements.txt`; same set in the standalone `turnstile-solver` repo.)
+
+Install: `apt-get install -y xvfb curl libavcodec62` (libavcodec60 on older Ubuntu), venv
+`/opt/ts-venv`, `pip install -r requirements.txt` (camoufox[geoip], playwright, browserforge,
+fastapi, uvicorn, pydantic), `python -m camoufox fetch`.
 Smoke: `curl -s -X POST http://<vps>:8080/turnstile -H 'content-type: application/json' -H 'X-API-Key: <key>' -d '{"url":"https://target.tld/signup","sitekey":"0x...","action":"signup"}'`
 Expect `ok:true` with a ~500-800 char token in 12-20s. If the site's widget has no explicit action,
 omit `action` (or send `""`). Health: `curl http://<vps>:8080/health` → `{"ok":true,"warm":true}`.
@@ -291,3 +295,32 @@ Implementation (see template): allowlist host (`TS_FORWARD_HOSTS`, default
 `curl -x <socks> -X POST ... --data-binary @-`, return `{status, body}`. The token was
 solved via ipfoxy with another sid (different IP) and was still accepted — siteverify
 does not bind the token to the solving IP.
+
+## Template/deployment updates (2026-12-23/24 review)
+
+- The canonical service is `assets/templates/turnstile_service.py` (also shipped in the
+  standalone `turnstile-solver` repo). It now:
+  - preserves the `TS_PROXY` scheme (`http`, `socks5`, `socks5h`; `socks5h` → `socks5` for the
+    browser, curl keeps the original), and rewrites usernames to a fresh
+    `-sessid-<hex>-ttl-30` ONLY for ipfoxy `customer-...` usernames; other proxies keep the
+    credentials exactly as supplied.
+  - fails closed: unset/placeholder `TS_API_KEY` → HTTP 503; key compared with
+    `secrets.compare_digest`.
+  - retries explicit render per attempt (`try` inside the 2-attempt loop) with a fresh proxy.
+  - assigns `_generic_solver` only after `_ensure_pool()` succeeds, otherwise resets it
+    (`/health` `warm` is false on startup failure). `main.py`'s `_ensure_pool()` also resets
+    a half-started pool and `_geoip` accepts an IP string (`--geoip 1.2.3.4`).
+  - generic mode (no `sitekey`) still uses the pre-warmed pool with the raw `TS_PROXY` username
+    (pins that exit IP until restart); fresh sessid + geoip applies to explicit mode and
+    `/http_post`.
+- `turnstile.service`: keep proxy/key only in `/root/ts.env` (an inline `Environment=` overrides
+  `EnvironmentFile`); port from `TS_PORT` (`sh -c '... --port ${TS_PORT:-8080}'`).
+- The deployed VPS `/opt/ts/ts_service.py` was still the pre-review copy (used `-sid-<hex>`
+  rotating and had non-fail-closed auth). When debugging, diff the live file against the template.
+- ipfoxy (`gate-sg.ipfoxy.io:58688`) was unreachable from the VPS on 2026-12-23/24 over both
+  HTTP and SOCKS5; op.wtf also down — `curl -x <proxy> https://api.ipify.org` first. During that
+  outage vidlark and veo3 solved Turnstile direct from the Hetzner IP in ~7–7.5 s.
+- Local Camoufox solvers in project code (vidlark, veo3) must pass `geoip=<exit ip>` +
+  `canvas_noise=False` and use a direct SOCKS5 proxy dict for the browser (username/password
+  separate from `server`), never the local HTTP bridge — HTTP proxy LeakWarnings + the
+  cloudflare-trace IP check failed (`NS_ERROR_PROXY_CONNECTION_REFUSED`) on ipfoxy HTTP.

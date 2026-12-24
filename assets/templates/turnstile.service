@@ -1,0 +1,15 @@
+[Unit]
+Description=Warm Turnstile token service
+After=network-online.target
+
+[Service]
+# Secrets live here (chmod 600): TS_API_KEY=..., TS_PROXY=..., TS_PORT=8080, TS_POOL=2, TS_FORWARD_HOSTS=...
+# Do NOT put TS_PROXY inline below: an inline Environment= overrides EnvironmentFile.
+EnvironmentFile=/root/ts.env
+WorkingDirectory=/opt/ts
+ExecStart=/bin/sh -c 'exec /usr/bin/xvfb-run -a /opt/ts-venv/bin/python -m uvicorn ts_service:app --host 0.0.0.0 --port ${TS_PORT:-8080}'
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

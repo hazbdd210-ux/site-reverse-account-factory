@@ -163,3 +163,15 @@ CLI (global options before the subcommand; key from `--key` or `TOKENHARBOR_API_
 - The free-tier allowance did not become usable on any of the tested proxy networks (US and GB
   residential included): after the first `:free` request the account reports
   `free_unavailable: true, used_pct: 100`. Document this to the user instead of promising free usage.
+
+## Repo/security updates (2026-12-23/24)
+
+- The standalone `tokenharbor` repo ships `python/` + `.env.example` (`TS_PROXY_TEMPLATE` only),
+  `README.md`, `docs/05-tokenharbor.md`. `accounts.jsonl` is generated + git-ignored (chmod 600)
+  and stores the proxy URL with the password masked (`:***@`).
+- `run_one()` keeps the partial record on post-signup exceptions (email/password/api_key/cookies
+  already collected) instead of discarding it; retries only on `error=="signup_failed"`.
+- Default CLI example is `--email-type domain --no-chat` (the free-tier chat probe consumes/locks
+  the free allowance); install needs `python -m camoufox fetch` too.
+- Claude Code model must be the free id `deepseek-v4.1-flash:free[1m]` — the unsuffixed
+  `deepseek-v4.1-flash` bills the wallet (new accounts have $0).

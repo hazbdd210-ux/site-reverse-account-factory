@@ -145,3 +145,21 @@ The username/password come from the user each time (env `PROXY`, `NANO_PROXY`,
   URL first and check `%{http_code}`; `000`/timeout = dead, fix the env/service.
 - Old habit: proxy dict for the browser is `{"server": "scheme://host:port",
   "username": ..., "password": ...}` (never put creds in `server`).
+
+## ProxyConfig helpers (vidlark; nanobanana3/veo3 only partly)
+
+- **vidlark only**: `ProxyConfig.from_url(url, sid)` strips an existing `-sid-<name>` (Aeon) OR matches
+  ipfoxy `-sessid-<name>-ttl-NN` (replaces the name with the normalized sid, keeps `-ttl-NN`)
+  before adding the per-account sticky id. Use the sticky `-sessid-` form for ipfoxy.
+  (`nanobanana3`/`veo3` still use Aeon-style `-sid-`; veo3 is HTTP-only and has no bridge.)
+- **vidlark only**: `ProxyConfig.browser_proxy` → direct browser proxy dict; for SOCKS5 it returns
+  `{"server": "socks5://host:port", "username": ..., "password": ...}` (credentials split out).
+  urllib keeps the local `Socks5HttpBridge` (`{"http": local, "https": local}`) — both exit via
+  the same sticky session. Never put credentials into `server`, and do not send Camoufox through
+  the HTTP bridge (LeakWarnings + cloudflare-trace IP check fails on ipfoxy HTTP).
+- When the proxy probe fails, run direct and ignore an env `*_PROXY_SID` (only an explicit CLI
+  `--proxy-sid` without a reachable proxy is an error).
+- `socks5h://` URLs work for ipfoxy on the same port as HTTP (58688); preserve the scheme in
+  curl/urllib style helpers.
+- Outage note: ipfoxy `gate-sg.ipfoxy.io:58688` (HTTP and SOCKS5) and op.wtf were unreachable
+  from the VPS on 2026-12-23/24 while direct VPS requests worked.

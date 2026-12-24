@@ -1,5 +1,6 @@
-patchright>=1.0.0          # optional legacy browser backend
-camoufox[geoip]>=0.4       # Camoufox: explicit-render Turnstile solver + turnstile_service.py
-fastapi>=0.110             # turnstile_service.py
-uvicorn>=0.29              # turnstile_service.py
-pydantic>=2.0              # turnstile_service.py
+camoufox[geoip]>=0.4.11,<0.6   # explicit-render Turnstile solver (sync Camoufox)
+playwright>=1.52,<1.63         # used by main.py CloudflareSolver
+browserforge>=1.2.4,<2         # fingerprint generator dependency of playwright/camoufox
+fastapi>=0.110                 # ts_service.py
+uvicorn>=0.29                  # ts_service.py
+pydantic>=2.0                  # ts_service.py

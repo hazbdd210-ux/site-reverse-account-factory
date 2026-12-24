@@ -24,9 +24,12 @@ the widget blank or stuck spinning; **Camoufox solved it reliably**.
   on machines without browsers.
 - Launch headless by default for plain page work, but for Turnstile solves use **headed**
   Camoufox under `xvfb-run` (headless is more detectable; the VPS solver runs headed). Proxy settings split into
-  `server` / `username` / `password` (playwright format). For SOCKS5 through a
-  local bridge, `server` is the bridge URL `http://127.0.0.1:<port>` (see
-  `proxy-and-bridge.md`).
+  `server` / `username` / `password` (playwright format). For SOCKS5 give Camoufox the
+  direct SOCKS dict (`server: socks5://host:port` + username/password) together with
+  `geoip=<exit ip>` and `canvas_noise=False`; keep the local `Socks5HttpBridge`
+  (`http://127.0.0.1:<port>`) for urllib only — an HTTP proxy makes Camoufox print the
+  "HTTP proxy carries no UDP" LeakWarning and the cloudflare-trace IP check failed with
+  `NS_ERROR_PROXY_CONNECTION_REFUSED` on ipfoxy HTTP (2026-12-24) (see `proxy-and-bridge.md`).
 - Use `browser.new_context(...)`; one persistent context per solver instance;
   guard with a `threading.Lock`.
 
@@ -108,7 +111,7 @@ use a proxy and therefore always differs).
 - Sticky proxy session ids with hyphens were rejected by one provider (407) —
   normalize `sid` to `[A-Za-z0-9]` before sending.
 - Plain HTTP proxy endpoint may time out for a target while the provider's
-  SOCKS5 endpoint works; prefer SOCKS5 via the local bridge.
+  SOCKS5 endpoint works; prefer SOCKS5 (direct to Camoufox, local bridge for urllib).
 - Cache nothing across accounts when a fresh sticky IP is used; close the
   browser/context between accounts.
 - **Camoufox `page.evaluate` runs in an isolated world** — `window.turnstileToken`

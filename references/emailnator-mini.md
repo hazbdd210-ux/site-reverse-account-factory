@@ -15,7 +15,10 @@ Store Set-Cookie from first response; send Cookie header on later calls.
 
 ## wait_for_message
 
-- Optional skip_existing set of message ids
+- Optional skip_existing set of message ids, or `known_ids=<ids captured BEFORE triggering
+  the email/register>` — prefer `known_ids`: a snapshot taken after send-otp can skip a code
+  that arrived before the first poll (nanobanana3 bug) and `skip_existing=False` can return
+  an old/ad message (protoface/nanobanana/veo3 all fixed this way)
 - Poll every `interval` until timeout
 - Soft filter on subject/from via `contains`
 - Return first new message dict or None
@@ -31,10 +34,11 @@ Prefer code near keywords (code|otp|pin|verify|confirm|كود|رمز).
 
 ## Hardened client behaviour (from live runs)
 
-- **Proxy fallback**: try the proxy opener first; on `Remote end closed
-  connection without response` / timeouts switch to a direct opener and log
-  `[emailnator] proxy failed ...; switching to direct`. Keep using direct for
-  that client instance if the proxy keeps failing.
+- **Proxy fallback**: try the proxy opener first; on proxy-level failures (URLError / timeout /
+  OSError, or HTTP 407/502/504) switch to a direct opener and log
+  `[emailnator] proxy failed ...; switching to direct`. Do NOT fall back on a target 4xx/5xx
+  answer (429/500 from Emailnator itself) — re-raise it. Close the old opener when switching;
+  keep using direct for that client instance.
 - **Transient 503** on `/api/message-list` (or message fetch): log and keep
   polling next interval instead of aborting the account.
 - **Rejected domains**: if signup answers `DISPOSABLE_EMAIL`, `INVALID_EMAIL`,

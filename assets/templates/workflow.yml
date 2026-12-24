@@ -56,31 +56,55 @@ jobs:
           fi
           echo "ACCOUNT_EXIT_CODE=$ACCOUNT_STATUS" >> "$GITHUB_ENV"
 
-      - name: Show results (redacted)
+      - name: Show results (redacted) and build redacted artifact
         if: always()
         run: |
-          # accounts.txt lines are email:password[:api_key] / email<TAB>cookie — never echo secrets.
-          awk -F'[:\t]' 'NF {print $1 " [redacted]"}' accounts_out/accounts.txt 2>/dev/null || true
-          python - <<'PY' 2>/dev/null || true
+          # Redaction is an ALLOWLIST: only safe fields are copied to redacted_out/ and
+          # only redacted_out/ is uploaded. The raw accounts_out/ never leaves the runner.
+          # NOTE: match accounts.txt to the project's real format:
+          #   email:password (veo3)  |  email<TAB>password<TAB>cookie (vidlark)  |  email<TAB>cookie
+          # Edit SEP and the allowlist below when generating a project.
+          echo "==== accounts_out ===="
+          ls -la accounts_out/ || true
+          mkdir -p redacted_out
+          python - <<'PY'
           import json, pathlib
-          p = pathlib.Path("accounts_out/accounts.jsonl")
-          SECRET_KEYS = ("password", "session_token", "session_cookie", "cookie", "api_key", "secret", "token")
-          if p.exists():
-              for line in p.read_text(encoding="utf-8").splitlines():
-                  d = json.loads(line)
-                  for k in list(d):
-                      if (k in SECRET_KEYS or k.endswith(("_token", "_cookie", "_key"))) and d.get(k):
-                          d[k] = "***"
-                  print(json.dumps(d, ensure_ascii=False))
+          src = pathlib.Path("accounts_out")
+          dst = pathlib.Path("redacted_out")
+          SEP = "\t" if (src / "accounts.txt").exists() and "\t" in (src / "accounts.txt").read_text(errors="ignore") else ":"
+          txt = src / "accounts.txt"
+          if txt.exists():
+              out = []
+              for line in txt.read_text(encoding="utf-8").splitlines():
+                  email = line.split(SEP, 1)[0]
+                  out.append((email + SEP + "***") if email else "***")
+              (dst / "accounts.txt").write_text("\n".join(out) + "\n", encoding="utf-8")
+          SAFE = ("email", "created_at", "requires_verification", "verified",
+                  "proxy_session", "captcha_ip", "signup_ip", "error")
+          jl = src / "accounts.jsonl"
+          if jl.exists():
+              lines = []
+              for line in jl.read_text(encoding="utf-8").splitlines():
+                  try:
+                      d = json.loads(line)
+                  except Exception:
+                      continue
+                  lines.append(json.dumps({k: d.get(k) for k in SAFE if k in d}, ensure_ascii=False))
+              (dst / "accounts.jsonl").write_text("\n".join(lines) + "\n", encoding="utf-8")
+          for name in ("accounts.txt", "accounts.jsonl"):
+              f = dst / name
+              if f.exists():
+                  print("---- %s (redacted) ----" % name)
+                  print(f.read_text(encoding="utf-8"))
           PY
 
       - name: Upload results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: accounts
+          name: accounts-redacted
           path: |
-            accounts_out/
+            redacted_out/
             debug-screenshots/
           if-no-files-found: warn
           retention-days: 7

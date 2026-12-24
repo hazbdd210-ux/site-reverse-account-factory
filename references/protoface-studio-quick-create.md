@@ -250,4 +250,25 @@ B=https://protoface-api.pages.dev; python3 -c 'import base64,json,sys;print(json
 
 `StudioClient(email, password)` → `billing()/balance()/catalog()/operation()/quote()/upload()/
 download_asset()/list_feed()/archive()/voices()/generate_image()/edit_image()/generate_speech()/run()`,
-CLI `balance | catalog | quote | image | edit | speech | runs | get`.
+CLI `balance | catalog | quote | image | edit | speech | video | runs | get`.
+
+## Client/CLI + signup updates (2026-12-23/24)
+
+- `protoface_studio.py` CLI: global `--email/--password/--debug` go BEFORE the subcommand
+  (or use `PROTOFACE_EMAIL` / `PROTOFACE_PASSWORD`). Subcommands: `balance`, `catalog`,
+  `quote`, `image`, `edit`, `speech`, **`video`** (`--model google/gemini-omni-1.2-flash`,
+  `--op video.generate|video.edit`, `--resolution`, `--duration`, `--aspect`, `--image/--video/--audio`
+  repeated; uploads local files via the operation's uploader input, e.g. `source-video`),
+  `runs`, `get`.
+- `omni_edit_onecmd.sh` is now a thin local wrapper around
+  `protoface_studio.py video --op video.edit --video in.mp4 --prompt ... --resolution 360p`.
+- `protoface_auto_accounts.py`: snapshot inbox message ids BEFORE `signup()`, collect every
+  6-digit candidate from new protoface mail(s) (keyword-adjacent first), confirm each candidate
+  until `confirmed` is true in the body (HTTP 200 alone is not enough), fall back to the verify
+  link. `--email-via-proxy` now really passes the proxy to EmailnatorClient.
+- No hardcoded proxy credentials: `build_aeon_proxy()` reads `AEON_PROXY_USER/PASSWORD/HOST/PORT`
+  or use `--proxy URL`; `--solver-url` defaults to `$TURNSTILE_SOLVER_URL` and errors if missing
+  (no hardcoded VPS host/port). Old copies contained a real aeonproxy user/password — rotate it.
+- `protoface_pipeline.py` redacts `sk_live_...` keys in its key/log output.
+- `.env.example` lists `TURNSTILE_SOLVER_URL`, `TURNSTILE_API_KEY`, `PROTOFACE_PROXY`,
+  `AEON_PROXY_*`, `PROTOFACE_EMAIL/PASSWORD`, `PROTOFACE_API_KEY`.

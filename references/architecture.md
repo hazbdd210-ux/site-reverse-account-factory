@@ -108,7 +108,9 @@ query account data):
 ## Auto creator loop
 
 1. mail.generate()
-2. send OTP (solve Turnstile only if `CAPTCHA_REQUIRED`; verify IP match)
+2. send OTP (check bundle/signup-config: solve proactively with the matching widget
+   `action` when the widget is unconditional, else lazily on `CAPTCHA_REQUIRED`; IP
+   consistency check is site-dependent)
 3. wait_for_message → extract OTP (link/code)
 4. signin OTP (resend once on INVALID_OTP/OTP_EXPIRED)
 5. verify session + balance; append Account to jsonl + txt
@@ -119,3 +121,17 @@ query account data):
 
 -n/--count, --delay, --out, --verify-timeout, --poll, --headed, -v/--verbose,
 --email-types, --proxy, --proxy-sid, --json (for post-signup API clients)
+
+## Config & standalone repo conventions (2026-12-23/24)
+
+- Every project folder ships `.env.example` with placeholders only (`PROXY`, `PROXY_SID`,
+  `TURNSTILE_SOLVER_URL`, `TURNSTILE_API_KEY`, account email/password, API key) + `.gitignore`
+  covering `.env`, `accounts/`, `accounts.jsonl`, `accounts.txt`, `*keys*`, `outputs/`.
+  Scripts read env vars (`os.environ.get`) and/or matching CLI flags; no credentials in defaults
+  or docstrings (`AEON_PROXY_USER/PASSWORD` instead of hardcoded users).
+- Standalone project repos contain the project code only (scripts, tests, README, config example,
+  LICENSE, .gitignore) — Cloudflare Workers/Pages stay in their own folders, not mixed into the
+  project repos, and `*.pages.dev` links are not part of the project README.
+- `accounts.txt` formats differ per project: vidlark `email<TAB>password<TAB>cookie`,
+  veo3 `email:password`, nanobanana3 `email<TAB>cookie`. CI redaction must split on the actual
+  separator and use an allowlist for JSONL fields (never upload raw `accounts_out/`).

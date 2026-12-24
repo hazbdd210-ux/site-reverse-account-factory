@@ -7,9 +7,11 @@ next run should not re-learn. No secrets/tokens/cookies here.
 
 - Sticky residential proxy per account; GitHub Actions `workflow_dispatch`
   with proxy URL as a repo secret (`VEO3_PROXY`).
-- Proxy HTTP port timed out → SOCKS5 + local HTTP CONNECT bridge shared by
-  browser and urllib. Hyphenated `-sid-` rejected with 407 → strip to
-  alphanumerics.
+- Historical (Aeon 7001 / nanobanana3-era provider): proxy HTTP port timed out →
+  SOCKS5 + local HTTP CONNECT bridge shared by browser and urllib; hyphenated `-sid-`
+  rejected with 407 → strip to alphanumerics. Current veo3 (`proxy_config.py`) uses an
+  HTTP proxy with `-sid-<name>` only (no bridge); vidlark handles SOCKS + ipfoxy
+  `-sessid-` (see below).
 - Gmail `+alias` rejected ("Email aliases are not supported") — classify as
   email rejection, not captcha (only CAPTCHA text means captcha); default to
   Emailnator domain addresses; retry duplicate emails with a new address.
@@ -462,8 +464,9 @@ Earlier notes in this file are partly wrong; these supersede them:
 - OTP email subject: `<6 digits> is your nanobanana3ai.cloud sign-in code` (code BEFORE
   the word "code" — keyword-near regex misses it, plain 6-digit fallback works).
   Inbox can contain ads/spam (e.g. "IET SSO … verification code") → only accept messages
-  whose subject/from match /nanobanana/i; also do NOT snapshot "known" message ids after
-  send-otp (email may arrive first → skipped) → just find nanobanana message.
+  whose subject/from match /nanobanana/i. Snapshot inbox message ids BEFORE send-otp and
+  pass them as `known_ids` to `wait_for_message` (a snapshot taken after send-otp skips a
+  fast-arriving code; `skip_existing=False` can return an ad/old mail).
 - `OTP_SEND_RATE_LIMITED` (429, retryAfter 60): per-IP rate limit on send-otp; after ~2
   new accounts from the CF Worker IP it fires — handle 429 (sleep retryAfter) or slow down.
 - one-shot live-verified 2026-12-23: new account (<new-account@example.tld>) +
@@ -652,3 +655,79 @@ Note: the balance endpoint returns signupHold and modelTrial per account; check
 - Deliverables: `~/tokenharbor-auto-accounts/{tokenharbor_auto.py, th_api.py, accounts.jsonl}`,
   docs `~/docs/05-tokenharbor.md` (also `emailnator.py`, `README.md` in the project); 9 accounts +
   keys in `~/.env` (`TOKENHARBOR_ACCOUNT_1..9_{EMAIL,PASSWORD,API_KEY,KEY_ID}`, `TOKENHARBOR_API_KEY`).
+
+## Vidlark (vidlark.ai) — better-auth + human-check cookie + credits (2026-12-23/24)
+
+- Flow: `/api/device {fp, visit}` (cookies `vl_did`, `vl_fp`) → Turnstile `POST /api/human {token}`
+  (human-check cookie; without it signup/send-verification → 403 `HUMAN_CHECK_REQUIRED`) →
+  `POST /api/auth/sign-up/email` → `POST /api/auth/send-verification-email` → verify mail
+  "Verify your email for Vidlark" `/api/auth/verify-email?token=...` → `POST /api/auth/sign-in/email`
+  → `POST /api/user/is-email-verified` (GET answers 405!) → `/api/credits` → `GET/POST /api/user/checkin`.
+- Email: disposable domains (`tmpmailtor.com`) are rejected: "Please sign up with a permanent
+  email address." dotGmail (type 3) works (types default `3,8,2,1`); treat "permanent email" as an
+  email rejection and retry the next type/address.
+- Live test 2026-12-24 (VPS, direct): Turnstile sitekey `0x4AAAAAAFTfSh3zaXmlLvrh` solved in
+  Camoufox in ~7 s (explicit render at origin root, DOM input read), account verified,
+  **103 credits** (100 gift + 3 check-in day 1), `flux-2-pro` 1k image (30 cr) generated OK;
+  video models (`seedance-1-5-pro`, `wan-3-0`) answered "needs a plan or a credit pack".
+- Local Camoufox solver needs `geoip=<exit ip>` + `canvas_noise=False` + direct SOCKS5 proxy dict
+  (do not route the browser through the local HTTP bridge: HTTP proxy LeakWarnings and the
+  cloudflare trace IP check failed with `NS_ERROR_PROXY_CONNECTION_REFUSED` on ipfoxy HTTP).
+- `ProxyConfig.from_url` must understand ipfoxy `-sessid-<name>-ttl-NN` usernames (replace the
+  name, keep the TTL suffix) — otherwise it appends `-sid-...` to an existing sessid username.
+- Both ipfoxy (`gate-sg.ipfoxy.io:58688`, HTTP and SOCKS5) and op.wtf were unreachable from the
+  VPS on 2026-12-23/24 while videolark and veo3 worked direct from the Hetzner IP.
+- CLI: `generate --mode motion` needs `--video`/`--video-url` forwarded as `video=`/`video_url=`
+  extras to `build_video_payload`; sign-in via `--email/--password` must solve the human check
+  on `HUMAN_CHECK_REQUIRED` (shared `_signin` helper).
+
+## Veo3AI (www.veo3ai.io) — accounts work, generation needs paid credits (2026-12-24)
+
+- Signup: Turnstile sitekey `0x4AAAAAABwzqT6AqNwHJZWq` → `POST /api/auth/signup
+  {email, password, captchaToken}` → mail "Veo3AI - Confirm Your Signup" link → verified.
+  Live test (VPS direct, Emailnator domain `mydefipet.live`): Turnstile 7.5 s, signup OK,
+  verify mail in ~7 s, verified. Only a real captcha message/error code may raise
+  `CaptchaRequired` — a generic `code:-1` (duplicate email, rejected `+tag` alias) is an ApiError.
+- Auth.js session for site APIs: `POST /api/auth/email-signin {email,password}` returns
+  `{success:true, user}` WITHOUT a cookie. Then `GET /api/auth/csrf` → `POST /api/auth/callback/email`
+  form-encoded `csrfToken,email,password,callbackUrl` (same cookie jar, `X-Auth-Return-Redirect: 1`)
+  sets `__Secure-authjs.session-token`. Then `GET /api/credits`, `POST /api/get-user-info`,
+  `GET /api/membership/status`, `GET /api/campaign/active`, `GET /api/video-models/availability`.
+- Generation: `POST /api/video-generation/submit {model, prompt, duration, aspect_ratio,
+  resolution, generate_audio, enable_prompt_enhancement, captchaToken}`; new users MUST send
+  `captchaToken` ("CAPTCHA verification is required for new users"); valid model ids (74) appear
+  in the unsupported-model error (`byteplus-seedance-2-5-text-to-video`, `byteplus-seedance-2-6-*`,
+  `fal-topaz-*`, `byteplus-omnihuman-*`, ...); poll `POST /api/video-generation/status {id}`.
+- **New accounts have 0 credits** → submit answered "积分不足，需要 60 积分，当前剩余 0 积分"
+  (need 60, have 0). `XMAS2026` campaign only adds bonus credits on paid plans; no free signup
+  credits, no daily check-in found.
+
+## Standalone project repos + agent review lessons (2026-12-23/24)
+
+- User wants each project as its own repo with **project code only**: no Cloudflare Workers /
+  `*.pages.dev` links inside; add `.env.example` (proxy, solver URL, account placeholders),
+  `.gitignore` for `.env`/`accounts*`, `LICENSE`, `README.md` with config + usage, tests.
+  Workers stay in their own folders (`~/nb3`, `~/nb-nanobanana3`, `~/protoface-api`).
+- Review with agents before pushing (one per repo): they caught real problems —
+  - hardcoded proxy credentials in defaults/docstrings (`<aeon-proxy-user>` + password in
+    protoface scripts and test fixtures) → read from env (`AEON_PROXY_USER/PASSWORD`) or
+    `--proxy`; rotate the password.
+  - GitHub Actions redaction bugs: veo3 `accounts.txt` is `email:password` (colon) and the step
+    split on tabs (wrote plaintext passwords to logs/artifact); JSONL redaction missed
+    `signup_raw`/`verify_link`/`verify_code`. Use an allowlist of safe fields and never upload
+    raw `accounts_out/`.
+  - Worker routes missing `API_KEY` checks (`image.js`, guest `status.js`), `resolveAccount`
+    outside try/catch, tasks `new_account` string `"false"` truthy, key/password echoed in
+    responses, `GET /api/studio/balance` creating accounts without `new_account=true`.
+  - `protoface_studio.py` CLI global `--email/--password` go BEFORE the subcommand; `video`
+    subcommand added (`--op video.generate|video.edit`, `--video` uploads via operation uploader
+    input, `--duration/--resolution/--aspect`).
+  - VPS-deployed `/opt/ts/ts_service.py` was older than the reviewed template (still `-sid-`
+    rotating, auth open when key unset). The template now: scheme-preserving TS_PROXY, ipfoxy
+    `customer-` sessid rewrite only, fail-closed `TS_API_KEY` (503 on unset/placeholder),
+    per-attempt retry, `_generic_solver` assigned only after `_ensure_pool()` succeeds.
+  - `main.py` fixes: `--geoip` accepts an exit IP string (`--geoip 1.2.3.4`), `_ensure_pool`
+    resets a half-started pool, JSON config scalars wrapped into lists for multi-value options.
+- Pushing private repos: the Termux `~/.git-credentials` token is invalid; use the VPS token
+  (`/root/.config/skill-sync/token` + git credential store) from the VPS; `git` there needs
+  `safe.directory`/`chown root` when files were copied from Termux.
