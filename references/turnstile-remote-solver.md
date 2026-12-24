@@ -32,11 +32,13 @@ The real service contract (the template implements all of it):
   add `canvas_noise=False` in `_browser_kwargs` too (LeakWarning bot tell).
 - Explicit mode runs the sync Camoufox solver in a thread (`asyncio.to_thread`), tries 2 times,
   and passes `action` into the HTML template.
-- `TS_PROXY` should be a SOCKS5 URL with an ipfoxy-style **sticky** `-sessid-<name>-ttl-30`
+- `TS_PROXY` is **optional**. When set it should be a SOCKS5 URL with an ipfoxy-style **sticky** `-sessid-<name>-ttl-30`
   username (ipfoxy: `-sessid-` pins the exit IP for the TTL; `-sid-` rotates on every request —
   tested 2026-12-23). The service generates a fresh `-sessid-<hex>-ttl-30` per solve, so the
   exit IP is stable for that solve; it fetches the exit IP via ipify through the same proxy for
-  `geoip=<ip>` and sets `canvas_noise=False`.
+  `geoip=<ip>` and sets `canvas_noise=False`. When `TS_PROXY` is unset/empty, everything runs
+  direct from the VPS IP (no proxy, no geoip) — this is the current production setup while
+  ipfoxy/op.wtf are down (2026-12-24).
 
 ## When the generic flow cannot work
 
@@ -191,8 +193,9 @@ Description=Warm Turnstile token service
 After=network-online.target
 
 [Service]
-# Secrets live here (chmod 600): TS_API_KEY=..., TS_PROXY=socks5h://user:pass@gate-sg.ipfoxy.io:58688,
+# Secrets live here (chmod 600): TS_API_KEY=..., [TS_PROXY=socks5h://user:pass@gate.ipfoxy.io:58688],
 # TS_PORT=8080, TS_POOL=2, TS_FORWARD_HOSTS=app.protoface.com
+# TS_PROXY is optional: leave it unset/empty for direct VPS IP (2026-12-24 setup, ipfoxy down).
 # Do NOT put TS_PROXY inline: an inline Environment= overrides EnvironmentFile.
 EnvironmentFile=/root/ts.env
 WorkingDirectory=/opt/ts
@@ -292,7 +295,10 @@ POST {TURNSTILE_SOLVER_URL}/http_post   X-API-Key: <key>
 
 Implementation (see template): allowlist host (`TS_FORWARD_HOSTS`, default
 `app.protoface.com`), build a fresh `socks5h://...-sessid-<random>-ttl-30` from TS_PROXY, run
-`curl -x <socks> -X POST ... --data-binary @-`, return `{status, body}`. The token was
+`curl -x <socks> -X POST ... --data-binary @-`, return `{status, body}`. If `TS_PROXY` is
+unset/empty it now runs `curl` **without `-x`** (direct VPS IP) instead of returning 500 — the
+VPS IP is still different from the Cloudflare Worker egress, so register no longer hits
+`signup_rate_limited` even while ipfoxy/op.wtf are down. The token was
 solved via ipfoxy with another sid (different IP) and was still accepted — siteverify
 does not bind the token to the solving IP.
 
@@ -344,5 +350,10 @@ does not bind the token to the solving IP.
     `ok:true` in **7.5s**; nb3-api `/api/nb3/one-shot` then created an Emailnator account
     (OTP + Turnstile auto-solve) in **~27s** (was failing with `CAPTCHA_REQUIRED` while the
     proxy was dead). vidlark/veo3 also already worked direct.
-  - `/http_post` (protoface) still needs a working proxy (`TS_PROXY`) for a fresh exit IP;
-    if the proxy is down it will fail, but explicit/generic Turnstile keeps working direct.
+  - **`/http_post` direct fallback (2026-12-24):** with `TS_PROXY` unset, `ts_service.py`
+    now uses `proxy_args = ["-x", socks_url] if socks_url else []` and runs `curl` direct
+    from the VPS IP (no 500 "no proxy configured"). Verified live: protoface-api
+    `new_account:true` registered through `/http_post` from the VPS IP while the Cloudflare
+    Worker egress was returning `signup_rate_limited`, then generated + edited
+    `google/nano-banana-3` (4 cr each; 50-credit new accounts). Template, `ts.env.example`,
+    `turnstile-solver` repo, and the live VPS `/opt/ts/ts_service.py` all updated/restarted.
