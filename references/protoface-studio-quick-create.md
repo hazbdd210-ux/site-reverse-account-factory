@@ -151,6 +151,8 @@ resolution), `video.reference` (prompt + images + reference_videos + aspect_rati
    HTTP 400 `{"error":"Too many signup attempts. Please wait and try again later.","code":"signup_rate_limited"}`.
    Fix: route ONLY the `register` POST through the solver VPS `POST /http_post` (fresh ipfoxy
    socks5 sid per call = new exit IP); confirm/login/ensure/keys stay on the Worker.
+   Since 2026-12-24 `/http_post` also works with **no TS_PROXY** (direct curl from the VPS
+   IP) — ipfoxy was down, and the VPS IP still avoids the Worker egress rate limit.
 
 ## Hosted port (protoface-api Worker)
 
@@ -272,3 +274,53 @@ CLI `balance | catalog | quote | image | edit | speech | video | runs | get`.
 - `protoface_pipeline.py` redacts `sk_live_...` keys in its key/log output.
 - `.env.example` lists `TURNSTILE_SOLVER_URL`, `TURNSTILE_API_KEY`, `PROTOFACE_PROXY`,
   `AEON_PROXY_*`, `PROTOFACE_EMAIL/PASSWORD`, `PROTOFACE_API_KEY`.
+
+## 2026-12-24 — nano-banana-3 generate/edit + account creation fixed end-to-end
+
+Live tests through the deployed Worker `https://protoface-api.pages.dev`:
+
+- **Generate:** `POST /api/studio/tasks` `{"new_account":true,"model":"google/nano-banana-3",
+  "prompt":"...","aspect_ratio":"1:1","resolution":"1k"}` → new account
+  (`source:"new-account"`), quote 4 credits, completed in ~50s (account creation included) →
+  PNG 1024x1024 1.02MB at `/api/studio/asset?id=<task_id>&asset=<asset_id>`.
+- **Edit:** same + `"operation":"image.edit","images":["https://.../api/studio/asset?..."]`
+  (or `data:image/png;base64,...`, or `asset_...`) → new account, 4 credits, completed in
+  ~59s → PNG 1024x1024 1.28MB. Without `operation`, an image + asset infers `image.edit`.
+- New account = 50 free credits/month → 12 nano-banana-3 images (4 cr each). **Free-plan
+  outputs carry the Protoface watermark** (text + diagonal band + PP logos); removal needs a
+  real top-up. Zero-watermark images: nb3-api (nanobanana3ai.cloud), where fresh accounts
+  only get 6 credits and nano-banana-3 costs 10 (use gpt-image-2-6 4cr / nano-banana-2 6cr).
+
+Fixes that made `new_account:true` reliable (deployed in `protoface-api/src/pf.js`):
+
+1. **Strict Protoface-only OTP filter.** Only read 6-digit codes from messages whose
+   subject/from contains `protoface` (`Protoface <no-reply@notify.protoface.com>`,
+   subject "Verify your Protoface email"). The old `proto.length ? proto : msgs` fallback
+   accepted a `kick`/ad verification code from the shared dotGmail inbox before the
+   Protoface mail arrived → `CONFIRM_FAILED: That confirmation code is incorrect.`
+   Fixed in the Worker (`createPfAccount`) and in `repos-separate/protoface/protoface_auto_accounts.py`
+   `_collect_codes` (poll until a Protoface mail exists; never return other senders' codes).
+2. **Retry with a new address** (up to 3 attempts) on `email_alias_exists`
+   ("An account already exists for this mailbox…"), disposable/permanent-email rejection,
+   or a confirm failure. Public temp-mail **domains are now rejected** by protoface
+   (tmpmailtor.com → "We can't create an account with this email address. Please use a
+   permanent personal or work email."); dotGmail (type 3) works. Emailnator dotGmail
+   dot-variants can alias an existing account → retry generates a fresh address.
+3. **Register proxy fallback.** Cloudflare Worker egress again hit
+   `signup_rate_limited` after a couple of attempts. With ipfoxy dead (`TS_PROXY` removed
+   from the solver unit 2026-12-24), `/http_post` now falls back to **direct curl from the
+   VPS IP** (`proxy_args = ["-x", socks_url] if socks_url else []`) instead of returning
+   500; the Worker's register then leaves from the Hetzner IP, not Cloudflare egress.
+   Template + `repos-separate/turnstile-solver/ts_service.py` updated to match.
+4. **Verify link** is not needed now (the email contains only the code, no link).
+
+One-shot curl (generate; edit = add `operation` + `images`):
+
+```bash
+B=https://protoface-api.pages.dev
+R=$(curl -sS -X POST $B/api/studio/tasks -H 'content-type: application/json' \
+  -d '{"new_account":true,"model":"google/nano-banana-3","prompt":"a cute robot reading a book, studio lighting","aspect_ratio":"1:1","resolution":"1k"}')
+ID=$(echo "$R" | python3 -c 'import sys,json;print(json.load(sys.stdin)["task_id"])')
+# poll GET $B/api/studio/tasks?id=$ID until status=completed, then:
+curl -sSL -o out.png "$B$(curl -sS "$B/api/studio/tasks?id=$ID" | python3 -c 'import sys,json;print(json.load(sys.stdin)["outputs"][0]["url"])')"
+```

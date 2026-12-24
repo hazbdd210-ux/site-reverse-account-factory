@@ -348,15 +348,18 @@ async def http_post(req: HttpPostReq, request: Request, x_api_key: str = Header(
     if u.scheme != "https" or u.hostname not in FORWARD_HOSTS:
         raise HTTPException(status_code=400, detail="host not allowed")
     pw, _exit_ip = _fresh_proxy_and_ip()
-    if not pw:
-        raise HTTPException(status_code=500, detail="no proxy configured")
-    user, pwd = pw.get("username", ""), pw.get("password", "")
-    port = int((pw.get("server") or ":1080").rsplit(":", 1)[-1])
-    host = (pw.get("server") or "").split("://", 1)[-1].rsplit(":", 1)[0]
-    socks_url = f"socks5h://{quote(user, safe='')}:{quote(pwd, safe='')}@{host}:{port}"
+    proxy_args = []
+    if pw:
+        user, pwd = pw.get("username", ""), pw.get("password", "")
+        port = int((pw.get("server") or ":1080").rsplit(":", 1)[-1])
+        host = (pw.get("server") or "").split("://", 1)[-1].rsplit(":", 1)[0]
+        socks_url = f"socks5h://{quote(user, safe='')}:{quote(pwd, safe='')}@{host}:{port}"
+        proxy_args = ["-x", socks_url]
+    # No proxy configured (e.g. TS_PROXY removed because ipfoxy was down) -> direct VPS IP.
+    # Still a different IP from the Cloudflare Worker egress, so it avoids the signup rate limit.
     ua = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
           "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36")
-    cmd = ["curl", "-sS", "-m", "45", "-x", socks_url, "-X", "POST", req.url, "-A", ua,
+    cmd = ["curl", "-sS", "-m", "45", *proxy_args, "-X", "POST", req.url, "-A", ua,
            "-H", "Content-Type: application/json", "-w", "\n%{http_code}"]
     for k, v in (req.headers or {}).items():
         if str(k).lower() in ("content-type", "user-agent", "content-length", "host"):

@@ -491,6 +491,31 @@ Cheapest 2k option that fits 6 credits: gpt-image-2 (standard) 2k = 5.
 Note: the balance endpoint returns signupHold and modelTrial per account; check
 `/api/nb3/balance?account=N` before choosing a model (trial is held → 6 credits max).
 
+### nanobanana3ai.cloud — 2026-12-24 live state (nb3-api end-to-end)
+
+- Solver VPS fix: inline ipfoxy `TS_PROXY` was dead (HTTP 407 / timeout) → removed from
+  `turnstile.service`; direct Hetzner IP solves nanobanana3 sitekey in ~7.5s. See
+  `turnstile-remote-solver.md` ("2026-12-24 production fix").
+- `/api/nb3/one-shot` now creates an account (Emailnator + OTP + Turnstile) in ~27s.
+  `signupHold` unchanged today: 6 credits, `modelTrial {remaining:0, reason:"not_eligible"}`.
+- `nano-banana-3` 1k (10 cr) on the fresh 6-credit account → `INSUFFICIENT_CREDITS:max=0`;
+  forcing `free_trial:"on"` → `MODEL_TRIAL_UNAVAILABLE:not_eligible` (server-side hold,
+  not a bug in the Worker). No credit-transfer/referral/daily-credit endpoint exists;
+  the only credit helpers on the site are admin gift codes (`/redeem`, campaign codes only).
+- Same API works on 6 credits with `gpt-image-2-6` 1k=4, `nano-banana-2` 1k=6,
+  `gpt-image-2` standard 1k=3 (see table above).
+- `/api/nb3/edit` live test 2026-12-24: reference as public URL + `model:"gpt-image-2-6"`,
+  1k, account 11 (6 cr) → completed in ~101s, `creditsUsed=4`, output 1254x1254 PNG
+  (3.19 MB) fetched via `/api/nb3/image?url=...&account=<email>` HTTP 200.
+- `/api/nb3/one-shot` with `references:[url|data-url]` does account + upload refs + edit;
+  `/api/nb3/generate|edit` accept `account` (index/email/substring) in NB3_ACCOUNTS or KV.
+- Current account balances (2026-12-24): no account has ≥10 credits; leftover credits:
+  #11=6 (→2 after test), #12=3, #5/#7/#8/#9=2, others 0. `nano-banana-3` therefore needs
+  an external account with ≥10 credits (`account` param) until the site lifts the trial hold
+  or a gift code is redeemed.
+- Public docs (`~/nb3/public/docs.html`) and `~/nb3/README.md` must not claim "new account
+  = trial Nano Banana 3"; state the 6-credit hold + affordable models.
+
 
 ## protoface Studio `/create` — session flow bypasses the API-key billing gate (2026-12-23)
 
@@ -731,3 +756,32 @@ Note: the balance endpoint returns signupHold and modelTrial per account; check
 - Pushing private repos: the Termux `~/.git-credentials` token is invalid; use the VPS token
   (`/root/.config/skill-sync/token` + git credential store) from the VPS; `git` there needs
   `safe.directory`/`chown root` when files were copied from Termux.
+
+## Protoface 2026-12-24 — nano-banana-3 via Studio Worker + account-creation fixes
+
+- **Working nano-banana-3 API with auto account creation:** `POST https://protoface-api.pages.dev/api/studio/tasks`
+  `{"new_account":true,"model":"google/nano-banana-3","prompt":"...","aspect_ratio":"1:1","resolution":"1k"}`
+  → new Protoface account (`source:"new-account"`), 4 credits, image PNG 1024x1024 (~50s including
+  account creation). Edit: add `"operation":"image.edit","images":["<url|data-url|asset_id>"]`
+  → 4 credits, ~59s with fresh account. New account = 50 credits/month = 12 images; free plan
+  outputs are watermarked. This is the live route when nano-banana-3 is needed now;
+  nanobanana3ai.cloud fresh accounts have only 6 credits and need 10 for nano-banana-3.
+- **OTP race bug (fixed):** shared Emailnator dotGmail inboxes also receive `kick`/ad
+  verification codes. The old filter `proto.length ? proto : msgs` took the first new mail's
+  code when the Protoface mail hadn't arrived → `CONFIRM_FAILED: That confirmation code is
+  incorrect.` Only accept codes from messages with `protoface` in subject/from; keep polling
+  until such a mail exists. Fixed in `protoface-api/src/pf.js` + repo
+  `protoface_auto_accounts.py::_collect_codes`.
+- **Email policy change:** protoface now rejects public temp-mail domains (tmpmailtor.com:
+  "We can't create an account with this email address. Please use a permanent personal or work
+  email."). dotGmail (type 3) works; dotGmail aliases can collide with an existing account →
+  `email_alias_exists` ("An account already exists for this mailbox…"). Retry up to 3 fresh
+  generated addresses on alias-exists/rejected-domain/confirm-failure.
+- **Register rate limit + no proxy:** Cloudflare Worker egress hits `signup_rate_limited`
+  after ~2 accounts. Solver `/http_post` (VPS) now falls back to **direct curl from the VPS
+  IP** when `TS_PROXY` is unset (`proxy_args = ["-x", socks_url] if socks_url else []`), so
+  Worker register still leaves from a non-Cloudflare IP while ipfoxy/op.wtf are down.
+  Template + `repos-separate/turnstile-solver/ts_service.py` updated; deployed VPS `/opt/ts/ts_service.py`
+  patched and restarted.
+- Auth order note: when env `PROTOFACE_STUDIO_EMAIL/PASSWORD` is set, `new_account:false`
+  always uses the env account; `new_account:true` is what triggers a fresh account.

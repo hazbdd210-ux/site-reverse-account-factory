@@ -324,3 +324,25 @@ does not bind the token to the solving IP.
   `canvas_noise=False` and use a direct SOCKS5 proxy dict for the browser (username/password
   separate from `server`), never the local HTTP bridge — HTTP proxy LeakWarnings + the
   cloudflare-trace IP check failed (`NS_ERROR_PROXY_CONNECTION_REFUSED`) on ipfoxy HTTP.
+- **2026-12-24 production fix — ipfoxy dead, solver now direct on the VPS IP**:
+  - ipfoxy briefly answered (gate/gate-us/gate-de returned exit IPs once) then every host
+    returned `HTTP 407 Proxy Authentication Required` with the same credentials; op.wtf
+    returned 502. Treat ipfoxy as down 2026-12-23/24 — do not trust a single successful
+    `curl -x`; test again right before relying on it.
+  - Production unit `/etc/systemd/system/turnstile.service` had a **hardcoded inline**
+    `Environment=TS_PROXY=socks5h://...@gate-sg.ipfoxy.io:58688` (overrides `/root/ts.env`,
+    which only held TS_API_KEY). With the dead proxy, `/turnstile` returned
+    `{"ok":false,"token":null,"attempts":2,"elapsed_ms":~89000}` (the two 45s attempts);
+    the generic browser pool could also crash startup with
+    `camoucore.exceptions.InvalidIP: Failed to get IP address: ... ipecho.net` → systemd
+    restart loop, and `/health` stopped answering. A warm pool is not proof the proxy works.
+  - Fix: `sed -i '/^Environment=TS_PROXY=/d' /etc/systemd/system/turnstile.service &&
+    systemctl daemon-reload && systemctl restart turnstile`. With `TS_PROXY` unset the
+    service launches Camoufox direct (no proxy, no `geoip`) from the Hetzner IP (FI) and
+    `/health` returns `{"ok":true,"warm":true,"pool":2}`.
+  - Verified 2026-12-24: solver token for nanobanana3ai (`sitekey 0x4AAAAAAGm3tqsyUt1HisUA`)
+    `ok:true` in **7.5s**; nb3-api `/api/nb3/one-shot` then created an Emailnator account
+    (OTP + Turnstile auto-solve) in **~27s** (was failing with `CAPTCHA_REQUIRED` while the
+    proxy was dead). vidlark/veo3 also already worked direct.
+  - `/http_post` (protoface) still needs a working proxy (`TS_PROXY`) for a fresh exit IP;
+    if the proxy is down it will fail, but explicit/generic Turnstile keeps working direct.
