@@ -785,3 +785,66 @@ Note: the balance endpoint returns signupHold and modelTrial per account; check
   patched and restarted.
 - Auth order note: when env `PROTOFACE_STUDIO_EMAIL/PASSWORD` is set, `new_account:false`
   always uses the env account; `new_account:true` is what triggers a fresh account.
+
+## Together chat CLI (third-party single-file script) — live audit (2026-12-25)
+
+Audited a user-supplied third-party single-file CLI (78 KB / 1,500 lines) for
+`chat.together.ai`. It is **not a project repo**: third-party code, kept locally for testing
+only, not pushed. Static audit: network destinations are only Together/Clerk/Vercel endpoints
+derived from the target; no obvious exfiltration. Still untrusted external code — run isolated,
+never with a real primary account.
+
+**What worked live**
+- Termux: `--help`, `info`, and no-login `ask` error path work. `Session.prime()` with the
+  script's full Chrome `DEFAULT_HEADERS` returned HTTP 200 (103,509 B HTML) with no challenge.
+  Playwright is not installed on Termux.
+- VPS (Hetzner, Python 3.14 + Playwright; chromium-1248 installed, Playwright expected 1260):
+  after symlinking `chromium-1260 -> chromium-1248` (or passing `executable_path`),
+  `Engine.start()` worked in 3.7–3.9 s (channel `chrome` missing → bundled chromium fallback).
+  `current_model()` = `DeepSeek V4.1 Flash (1214)`; `list_models()` returned 8 models
+  (`DeepSeek V4.1 Flash (1214)`, `GLM-5.3`, `GLM-5.3-Flash`, `GLM-5.2`, `Kimi K3.1 Pro`,
+  `MiniMax-M3.1-Flash`, `DeepSeek V4.1 Flash (1017)`, `DeepSeek V4.1 Flash`).
+  Guest `eng.send("Reply with exactly: OK")` → `{"content":"OK","reasoning":"","searches":[],"sources":[]}`
+  in 1.8 s (browser + SSE/response parser path works without login).
+- Reusable templates live-tested: `vercel_clearance.py` found `_vcrcs` in ~1.0 s on VPS;
+  `clerk_auth.py` read-only probe (Termux + VPS) returned the client keys + cookies, handshake
+  `False` signed out; `sse_fetch_hook.js` captured 57 SSE events from a guest chat and
+  reconstructed the answer from `choices[].delta.content`.
+- Clerk read-only probe (`GET /v1/client?_clerk_js_version=5.0.0`): returned client object keys
+  `captcha_bypass, cookie_expires_at, created_at, id, last_active_session_id,
+  last_authentication_strategy, object, sessions, sign_in, sign_up, updated_at`; set
+  `__client` (clerk host), `__client_uat` + instance-suffixed copy (app domain), `__cf_bm`,
+  `_cfuvid`. `handshake()` with no session → `False` (no `__session`). Bare urllib UA got 403
+  from Clerk/Cloudflare; Chrome-like headers required.
+
+**What failed / is outdated**
+- **Vercel challenge v2**: the built-in pure-Python PoW solver runs (2.0 s on Termux; 0.2–0.4 s
+  on VPS) but `POST /.well-known/vercel/security/request-challenge` is rejected **HTTP 400**
+  (Termux + VPS); Node-run official WASM worker without browser signals got **705**, browser-UA
+  variants **708**, no `_vcrcs`. Real Chromium POST → **204** + `_vcrcs` cookie (solution
+  3×16-hex joined by `;`, no `3.0;` prefix, binary proof body). Details + tested browser helper:
+  `references/vercel-challenge-v2.md`.
+- No Together credentials on host → Clerk sign-in/OTP/paid chat not live-tested (code-read only);
+  sign-up is not implemented in the script. Script warns `default package = 0` / disabled
+  textarea when credits are exhausted.
+
+**Reusable patterns taken into the skill**
+- Real-browser Vercel v2 clearance (`assets/templates/vercel_clearance.py`, live-tested on VPS:
+  found `_vcrcs` in ~1 s).
+- Clerk auth flow + OTP state machine (`references/clerk-auth-flow.md`,
+  `assets/templates/clerk_auth.py`, read-only live-tested).
+- Playwright hidden engine: route interception for `**/api/chat-completion*` + optional Kasada
+  `x-is-human` injection, `expose_function` + fetch hook for SSE, response/DOM fallbacks,
+  model-selector selectors, hydration check, credits check (`references/kasada-playwright-sse.md`,
+  `assets/templates/sse_fetch_hook.js`, live-tested: 57 SSE events, captured streamed answer).
+- Multi-account cookie jars (per-account file chmod 0600, `accounts.json` index, password never
+  stored, cookie-import raw/JSON/Netscape); validity check via Clerk ≠ chat credits.
+
+**Bugs / risks noted**
+- `send()` retries composing up to 4× if no response/stream after 6–8 s → duplicate-submit risk
+  when the server is slow to start streaming.
+- Tool-call completion heuristic `args.strip().endswith('}')` is fragile for nested/streamed JSON.
+- Playwright `channel:'chrome'` fails on bare headless Linux; revision mismatch needs
+  `executable_path` or symlink; Kasada/headless anti-bot automation may violate site ToS.
+- OTP requires an interactive TTY; `_account_valid()` doesn't check credits; cookie jars store
+  session tokens plaintext on disk (0600).

@@ -10,3 +10,10 @@ __pycache__/
 *.pyc
 node_modules/
 .DS_Store
+
+# Cookie jars / browser sessions produced by templates
+session/
+cookies*.txt
+cookies*.json
+*_cookies.txt
+*_cookies.json

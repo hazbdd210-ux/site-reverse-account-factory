@@ -19,11 +19,14 @@ REST/MCP/CLI bridges next to legacy/on-prem software without an API.
 - [`references/tokenharbor-account-factory.md`](references/tokenharbor-account-factory.md) — Token Harbor (tokenharbor.ai): Next.js server-action signup, free-model consent, email verify, `thk_live_` API keys, free-tier/network rules
 - [`references/vidlark-account-factory.md`](references/vidlark-account-factory.md) — Vidlark (vidlark.ai): better-auth email+password + Turnstile human-check cookie, dotGmail requirement, 103 credits (100 signup gift + 3 check-in), image generation on gift credits, plan-gated video models
 - [`references/veo3-account-factory.md`](references/veo3-account-factory.md) — Veo3AI (veo3ai.io): signup + verify link, Auth.js session via `callback/email`, 0 credits on signup, video-generation submit/status API notes
+- [`references/vercel-challenge-v2.md`](references/vercel-challenge-v2.md) — Vercel challenge v2 (2026-12-25): token format, Go WASM + proof body, why the legacy Python solver fails (400/705/708), real-browser `_vcrcs` clearance
+- [`references/clerk-auth-flow.md`](references/clerk-auth-flow.md) — Clerk auth: sign_ins status machine, email_code OTP, session token mint + handshake, cookies, multi-account jars
+- [`references/kasada-playwright-sse.md`](references/kasada-playwright-sse.md) — Kasada `x-is-human` + hidden Playwright engine + SSE fetch hook + model-selector/credits checks
 - [`references/`](references/) — other site-reverse references (captcha, temp mail, proxies, hosting): e.g. `protoface-studio-quick-create.md` (Studio `/create` media flow + worker port + watermark notes), `turnstile-remote-solver.md` (VPS solver, action, /http_post), `generated-media-hosting.md` (tmpfiles upload), `vidlark-account-factory.md`, `veo3-account-factory.md`
 - [`scripts/`](scripts/) — helper scripts (including `opencode_bridge_*.mjs` test tools)
 - [`bridge/`](bridge/) — **complete sanitized bridge bundle** (opencode-bridge source including the 2026-12-22 per-SID rotation fix + ops + docs + scripts + security note, Bridge Anything skill + README, and [`bridge/bridge-complete.zip`](bridge/bridge-complete.zip)) — no `config.json`
 - [`assets/opencode-bridge/`](assets/opencode-bridge/) — bundled bridge source + ops files (`bridge.mjs`, `run.sh`, `config.example.json`, systemd unit, Claude Code env template, `README.md`, `FINDINGS.md`, `PROVENANCE.md`, `bridge-files.zip`) — sanitized, no `config.json`
-- [`assets/`](assets/) — signup/CAPTCHA templates
+- [`assets/`](assets/) — signup/CAPTCHA templates (incl. `vercel_clearance.py`, `clerk_auth.py`, `sse_fetch_hook.js`)
 
 ## Secrets
 

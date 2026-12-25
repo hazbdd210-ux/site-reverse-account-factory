@@ -21,6 +21,8 @@ Turn any target site into a working auto-account creator. Output is production-r
 - User asks about `/opt/opencode-bridge`, Claude Code on OpenCode free models
   (`deepseek-v4.1-flash-free`), 1M-token prompts, or 429/quota/proxy rotation
   through the local Anthropic bridge
+- User shares a third-party CLI/script to audit, or the site uses Vercel challenge,
+  Clerk auth, Kasada `x-is-human`, or an SSE-only chat UI
 - User needs data from legacy/on-prem software with no usable API (practice
   management, dealer, tax/accounting, ERP, desktop DB) and wants a bridge,
   REST API or MCP server for it (`references/bridge-anything/`)
@@ -41,12 +43,14 @@ Turn any target site into a working auto-account creator. Output is production-r
    - Open homepage + signup/login pages
    - Identify auth model: email+password API, form POST, SPA, OAuth-only, magic link
    - Note domain, base API host, any CDN or Cloudflare
+   - Identify external auth + edge protection: Clerk frontend API (`clerk.<domain>`), Vercel challenge headers (`x-vercel-mitigated`, `x-vercel-challenge-token`), browser-minted headers (Kasada `x-is-human`), and whether responses stream SSE
 
 2. **Capture the real signup request**
    - Use browser tools with network capture while performing (or simulating) signup
    - Record: method, full URL, request headers, request body, response status + body
    - Extract captcha type (Turnstile / reCAPTCHA / hCaptcha / none) and sitekey
    - Extract verification method (link in email, OTP code, none)
+   - If a request answers 403/429 with `x-vercel-mitigated: challenge` / `x-vercel-challenge-token`, clear it in a real browser and reuse `_vcrcs`; the legacy Python v2 PoW fails live (400/705/708) — `references/vercel-challenge-v2.md`
 
 3. **Temp email**
    - Default: Emailnator-style client (generate + message-list + message body)
@@ -57,6 +61,7 @@ Turn any target site into a working auto-account creator. Output is production-r
    - Cloudflare Turnstile → **Camoufox** persistent browser solver (explicit render HTML via `page.route` under target origin, duplicate-render guard, pass the widget `action` from the bundle, callback writes token into `<input name="cf-turnstile-response">` and you poll that DOM input — NOT `window.turnstileToken` (isolated world), checkbox click at `box.x+20, box.y+height/2`). Patchright/playwright were unreliable on some widgets.
    - Solve **lazily** when the site answers `CAPTCHA_REQUIRED` (send token in the site's header e.g. `x-captcha-response` and retry), but check the bundle/signup-config first: sites that render the widget unconditionally (protoface `action:"signup"`) must be solved proactively with the matching `action`; a token without it is rejected `challenge_failed`.
    - With a proxy, comparing browser vs HTTP egress IP is a diagnostic for a burnt proxy, not a universal rule — Turnstile tokens are not IP-bound (test cross-IP portability; needed for Worker→VPS-solver flows).
+   - Vercel challenge (HTTP 429/403 + `x-vercel-mitigated: challenge` + `x-vercel-challenge-token`): current v2 uses `challenge.v2.min.js` + Go WASM + a binary proof body; the legacy pure-Python seed/multiplier solver is rejected live (400/705/708). Let a real browser solve it, wait for the httpOnly `_vcrcs` cookie, export cookies. See `references/vercel-challenge-v2.md` + `assets/templates/vercel_clearance.py`.
    - reCAPTCHA / hCaptcha → same browser approach or note 2captcha-style service if user has key
    - Store sitekey as constant. See `references/cloudflare-turnstile-camoufox.md`.
 
@@ -67,6 +72,7 @@ Turn any target site into a working auto-account creator. Output is production-r
      - `resend_verification` / `forgot_password` if captured
    - Raise typed errors: CaptchaRequired, EmailNotConfirmed, RateLimited, ApiError
    - better-auth OTP variant: `POST /api/auth/email-otp/send-verification-otp`, `POST /api/auth/sign-in/email-otp`, cookie `__Secure-better-auth.session_token`. See `references/better-auth-otp.md`.
+   - Clerk-auth sites (`clerk.<domain>`; cookies `__client`, `__client_uat`, `__session`): `POST /v1/client/sign_ins` → status machine (`needs_first_factor` password; `needs_second_factor`/`needs_client_trust` → email_code) → session `/touch` + `/tokens` (JWT `__session`) → handshake. Clerk sits behind Cloudflare: bare urllib got 403, Chrome-like headers worked. See `references/clerk-auth-flow.md` + `assets/templates/clerk_auth.py`.
 
 6. **Verification**
    - Poll inbox with timeout
@@ -87,6 +93,7 @@ Turn any target site into a working auto-account creator. Output is production-r
 9. **Post-signup API client (if the user wants site features: generation, editing, data)**
    - Reuse the saved session cookie with pure HTTP; no browser needed after signup.
    - For TanStack Start apps: server functions `/_serverFn/<hash>`, Seroval JSON wire format, GET `?payload=`, POST `{"t":node,"f":127,"m":[]}`, response `{result,error,context}` with `$TSR/Error` plugin. Write a codec module + tests. See `references/tanstack-seroval-api.md`.
+   - For SPA chat needing a browser-minted anti-bot header (Kasada `x-is-human`), SSE-only streaming, or React-managed model/credit UI: hidden Playwright engine + route interception + fetch hook. See `references/kasada-playwright-sse.md` + `assets/templates/sse_fetch_hook.js`.
    - Capture schemas/constraints from the JS bundle (fields, enums, prices, trial rules, max references); read-only calls first (credit table, trial, bogus status id), then free-trial live call, then paid call.
    - Uploads are usually plain multipart `/api/...` endpoints; downloads may need Cookie + Referer and relative URLs.
    - Surface server error codes as typed errors (`INSUFFICIENT_CREDITS`, `QUOTE_CHANGED`, ...).
@@ -272,6 +279,9 @@ defaults `accounts/` and `outputs/` next to itself.
 | OAuth-only (Google/Microsoft) | Stop pure HTTP path. Offer browser OAuth automation or ask user for token strategy |
 | Magic link only | Temp email + poll + open link |
 | Heavy bot protection / fingerprint | Browser path required; document limitations |
+| HTTP 429/403 + `x-vercel-mitigated: challenge` / `x-vercel-challenge-token` | Real-browser clearance; wait for httpOnly `_vcrcs`, export cookies. Legacy Python PoW POST returns 400/705/708 (don't ship it as solver). See `references/vercel-challenge-v2.md` |
+| Clerk auth host `clerk.<domain>`; cookies `__client` / `__client_uat` / `__session` | `POST /v1/client/sign_ins` → first/second factor → session `/touch` + `/tokens` → handshake; Chrome-like headers required (bare urllib = 403); script reviewed has no sign-up. See `references/clerk-auth-flow.md` |
+| Chat POST needs Kasada `x-is-human` / SSE stream / model dropdown | Hidden Playwright engine + route intercept + fetch hook; guest flow live-tested (OK in 1.8 s; 57 SSE events captured); watch duplicate-submit retry. See `references/kasada-playwright-sse.md` |
 | Need sticky IP per account / Turnstile IP burned | ipfoxy **sticky** = `customer-...-cc-<CC>-sessid-<name>-ttl-30` (same exit for ttl minutes; works over HTTP and `socks5h://`); `-sid-<name>` rotates per request (a fresh `-sessid-<hex>-ttl-30` per solve = stable IP per solve); op.wtf `sid-<name>` was down on 2026-12-23 (health-check with `curl -x <proxy> https://api.ipify.org` before use); verify exit IP via ipify (`references/proxy-and-bridge.md`) |
 | TanStack Start app (`/_serverFn/<hash>`, `x-tss-serialized`) | Seroval JSON codec + server fn client (`references/tanstack-seroval-api.md`) |
 | Signup needs Turnstile but API runs on Worker/CI (no browser) | remote Turnstile solver over HTTP: `POST /turnstile {url, sitekey, action?}` + `X-API-Key`; match the site's widget `action`; sites keeping the token in React state need explicit render, not the generic `{url}` flow (`references/turnstile-remote-solver.md`) |
@@ -309,6 +319,9 @@ defaults `accounts/` and `outputs/` next to itself.
 - Read `references/emailnator-mini.md` when wiring temp email (the full v1.0 client is `references/emailnator-full-client.md` — it is what ships in the project folders).
 - Read `references/cloudflare-turnstile-camoufox.md` before writing a Turnstile solver.
 - Read `references/better-auth-otp.md` for passwordless OTP sites.
+- Read `references/vercel-challenge-v2.md` when a site answers 429/403 with `x-vercel-challenge-token` (legacy Python PoW rejected; browser `_vcrcs` clearance + tested helper).
+- Read `references/clerk-auth-flow.md` for Clerk prebuilt auth (sign_ins status machine, OTP, session tokens + handshake, multi-account jars).
+- Read `references/kasada-playwright-sse.md` for Kasada `x-is-human`, hidden Playwright chat engines, and SSE fetch hooks.
 - Read `references/opencode-bridge.md` for the complete local OpenCode free-gateway ↔ Anthropic bridge manual (topology, config, HTTP API, model/byte/token limits, translation, session ids, 9-transport rotation chain, error mapping, gateway UA lanes/shape gates, per-session-ID 10-request #11 wall + SID/IP double lock + per-IP 40-request quota, Claude Code setup/retry behavior, code map, operational checklist). Evidence appendices: `references/opencode-bridge-full-investigation-2026-12-22.md` (10-phase empirical investigation), `references/opencode-bridge-protocol-audit-2026-12-22.md` (protocol audit → 1,287-line hardened bridge), `references/opencode-bridge-test-429.md` (Dec 21 429/rotation proof), `references/opencode-bridge-test-quota.md` (Dec 22 per-IP 40 verdict; per-session claims superseded).
 - Read `references/bridge-anything/SKILL.md` (+ `references/bridge-anything-integration.md`) when building a REST/MCP/CLI bridge to legacy/on-prem software without an API; details in `references/bridge-anything/references/{bridge-blueprint,find-the-data,legal-and-data-protection,publish-to-opencoupler}.md`.
 - Read `references/proxy-and-bridge.md` when the signup must run through a sticky proxy (includes live provider cheat-sheets: ipfoxy, op.wtf, aeon — URL shapes, sticky/geo usernames, burnt-IP rule, health probe; ipfoxy SOCKS5 with `-sessid-<name>-ttl-30` (sticky; `-sid-` rotates per request) is the current solver proxy, op.wtf had an outage on 2026-12-23 — health-check before use; op.wtf section also feeds the opencode-bridge pool).
@@ -323,7 +336,7 @@ defaults `accounts/` and `outputs/` next to itself.
 - Read `references/veo3-account-factory.md` for Veo3AI (veo3ai.io): signup + verify link (works direct), Auth.js session via `callback/email`, 0 credits on signup, `/api/video-generation/submit|status` + model ids + captchaToken rule.
 - Read `references/cloudflare-pages-functions-port.md` for porting a Python creator/client to Cloudflare Pages Functions + deploying from Termux.
 - Read `references/lessons-from-projects.md` for pitfalls already solved on real sites.
-- Copy patterns from `assets/templates/` when generating new files (`turnstile_service.py` = ready FastAPI remote Turnstile service template).
+- Copy patterns from `assets/templates/` when generating new files: `turnstile_service.py` = ready FastAPI remote Turnstile service; `vercel_clearance.py` = live-tested browser `_vcrcs` clearance helper; `clerk_auth.py` = Clerk sign-in/OTP/handshake client; `sse_fetch_hook.js` = live-tested SSE fetch hook.
 - Before pushing, optionally run the `reverse-skill-reviewer` subagent (template: `assets/templates/skill-reviewer-agent.md`, installed at `~/.claude/agents/reverse-skill-reviewer.md`) to review the skill for outdated / contradictory / missing content.
 
 ## Keeping this skill updated (required)
