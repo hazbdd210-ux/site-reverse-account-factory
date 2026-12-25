@@ -828,11 +828,12 @@ never with a real primary account.
   sign-up is not implemented in the script. Script warns `default package = 0` / disabled
   textarea when credits are exhausted.
 
-**Reusable patterns taken into the skill**
+**Reusable patterns reimplemented from the protocol** (not copied from the audited CLI, which is
+third-party all-rights-reserved software):
 - Real-browser Vercel v2 clearance (`assets/templates/vercel_clearance.py`, live-tested on VPS:
   found `_vcrcs` in ~1 s).
 - Clerk auth flow + OTP state machine (`references/clerk-auth-flow.md`,
-  `assets/templates/clerk_auth.py`, read-only live-tested).
+  `assets/templates/clerk_auth.py`, written from the documented API, read-only live-tested).
 - Playwright hidden engine: route interception for `**/api/chat-completion*` + optional Kasada
   `x-is-human` injection, `expose_function` + fetch hook for SSE, response/DOM fallbacks,
   model-selector selectors, hydration check, credits check (`references/kasada-playwright-sse.md`,

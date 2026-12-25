@@ -39,21 +39,21 @@ Obtains the httpOnly `_vcrcs` cookie from a real browser (the site's own worker 
 python vercel_clearance.py --url https://target.example/ --out cookies.json
 # Playwright revision mismatch (expects 1260, has 1248) -> pass executable or symlink revisions:
 python vercel_clearance.py --url https://target.example/ \
-  --executable /root/.cache/ms-playwright/chromium-1248/chrome-linux64/chrome
+  --executable /path/to/ms-playwright/chromium-1248/chrome-linux64/chrome
 ```
 
-Live-tested 2026-12-25 on VPS against `chat.together.ai`: `ok:true`, `_vcrcs` found in ~1 s (domain `chat.together.ai`, httpOnly/secure/sameSite=None, ~58 min expiry). Outputs cookie names only by default; `--out` writes full cookies mode 0600; `--print-cookie-header` prints just the clearance cookie.
+Live-tested 2026-12-25 on VPS against `chat.together.ai`: `ok:true`, `_vcrcs` found in ~1 s (domain `chat.together.ai`, httpOnly/secure/sameSite=None, ~58 min expiry). Outputs cookie names only by default; `--out` writes full cookies JSON mode 0600; `--print-cookie-header` prints just the clearance cookie as `name=value`. See `references/vercel-challenge-v2.md` in the skill for the full protocol notes.
 
 ## Clerk auth client (`clerk_auth.py`)
 
-Generic Clerk frontend-API client: `ClerkAuth(app_origin, clerk_origin, jar_path=...)` with `client()`, `sign_in()`, `NeedCode` + `submit_code()`, `activate()`, `handshake()`, `is_session_valid()`, cookie jar persistence (0600), and pasted-Cookie import.
+Generic Clerk frontend-API client written from the documented protocol: `ClerkSession(app_origin, clerk_origin, cookie_file=...)` with `get_client()`, `sign_in_with_password()`, `VerificationNeeded` + `submit_email_code()`, `activate()`, `handshake()`, `session_is_active()`, `put_cookie()`, `import_cookie_header()`, and jar persistence (0600).
 
 ```bash
 python clerk_auth.py --app https://target.example --clerk https://clerk.target.example --jar clerk_cookies.txt
 # with credentials: CLERK_PASSWORD=... python clerk_auth.py ... --email you@example.com
 ```
 
-Live-tested read-only 2026-12-25 (Termux + VPS) against `clerk.chat.together.ai`: `GET /v1/client` returned the documented key set and set `__client` / `__client_uat=0` (+ suffixed twin) / `__cf_bm` / `_cfuvid`; `handshake()` without a session returned `False`. **Sign-in/OTP/token-mint paths are code-derived and not live-tested with credentials.** Bare urllib UA got HTTP 403 — Chrome-like headers are required (already included). See `references/clerk-auth-flow.md`.
+Live-tested read-only 2026-12-25 (Termux + VPS) against `clerk.chat.together.ai`: `GET /v1/client` returned the documented key set and set `__client` / `__client_uat=0` (+ suffixed twin) / `__cf_bm` / `_cfuvid`; `handshake()` without a session returned `False`. **Sign-in/OTP/token-mint paths are code-derived and not live-tested with credentials.** Bare urllib UA got HTTP 403 — Chrome-like headers are required (already included). See `references/clerk-auth-flow.md` in the skill.
 
 ## SSE fetch hook (`sse_fetch_hook.js`)
 
@@ -65,4 +65,4 @@ page.expose_function("__sse_emit", lambda raw: events.append(json.loads(raw)))
 page.add_init_script(path="sse_fetch_hook.js")
 ```
 
-It wraps `window.fetch`, matches URLs containing `/api/chat-completion` (edit `URL_INCLUDES` in the file), clones the response body, and emits `{url, type:"data", data}` for each `data:`/JSON line plus `{url, type:"end"}`. Live-tested 2026-12-25 on VPS against `chat.together.ai`: 57 events captured from a guest chat; answer reconstructed from `choices[].delta.content`. See `references/kasada-playwright-sse.md`.
+It wraps `window.fetch`, matches URLs containing `/api/chat-completion` (edit `URL_INCLUDES` in the file), clones the response body, and emits `{url, type:"data", data}` for each `data:`/JSON line plus `{url, type:"end"}`. Live-tested 2026-12-25 on VPS against `chat.together.ai`: 57 events captured from a guest chat; answer reconstructed from `choices[].delta.content`. See `references/kasada-playwright-sse.md` in the skill.

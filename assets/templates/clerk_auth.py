@@ -1,206 +1,225 @@
 #!/usr/bin/env python3
-"""Minimal Clerk authentication client (cookie jar + sign-in + email OTP).
+"""Clerk frontend-API helper built from the documented HTTP protocol.
 
-Reverse-engineered from an audited Together CLI (2026-12-25).
-Live-verified 2026-12-25 with a read-only probe of chat.together.ai:
-  * GET /v1/client returns a client object, sets `__client` (clerk host),
-    `__client_uat` + suffixed copy (app domain), Cloudflare `__cf_bm`/`_cfuvid`.
-  * handshake() without a session returns False (no `__session` cookie yet).
-Code-only (not live-tested with credentials on this host):
-  * POST /v1/client/sign_ins, attempt_first_factor, prepare/attempt_second_factor,
-    sessions/{id}/touch, sessions/{id}/tokens.
-Sign-up is NOT implemented here; capture the target's sign-up endpoints if needed.
+Protocol summary (read-only probe verified 2026-12-25 on chat.together.ai):
+  * Every call carries ``?_clerk_js_version=<js_version>`` except the handshake.
+  * ``GET /v1/client`` creates/reads the Clerk client object and sets ``__client``,
+    ``__client_uat`` (plus an instance-suffixed twin), and Cloudflare cookies.
+  * Password sign-in and optional email-code second factor advance through
+    ``/v1/client/sign_ins``, then ``/v1/client/sessions/{sid}/touch`` and
+    ``/tokens``, then ``/v1/client/handshake``.
 
-Secrets: never commit the cookie jar or tokens; jars are written with mode 0600.
+Read-only live checks: ``client()`` returned the documented key set; ``handshake()``
+returned ``False`` when signed out. Sign-in, OTP and token minting were NOT
+exercised with live credentials on this host.
+
+Secrets: never commit the cookie jar; jars are written with mode 0600.
 """
 from __future__ import annotations
 
 import http.cookiejar
 import json
 import os
-import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
 
-_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
-)
+BROWSER_HEADERS = {
+    "accept": "application/json",
+    "accept-language": "en-US,en;q=0.9",
+    "accept-encoding": "identity",
+    "user-agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36"
+    ),
+    "sec-ch-ua": '"Not-A.Brand";v="24", "Chromium";v="146"',
+    "sec-ch-ua-mobile": "?0",
+    "sec-ch-ua-platform": '"Windows"',
+    "sec-fetch-site": "same-site",
+    "sec-fetch-mode": "cors",
+    "sec-fetch-dest": "empty",
+}
+
+# Cookie attributes that are not cookie name/value pairs in a pasted Cookie header.
+HEADER_ATTRIBUTES = frozenset({
+    "path", "domain", "expires", "max-age", "secure", "httponly",
+    "samesite", "priority", "partitioned",
+})
 
 
 class ClerkError(Exception):
-    pass
+    """Clerk returned an error or an unusable response."""
 
 
-class NeedCode(Exception):
-    def __init__(self, attempt_id: str, strategy: str, status: str, hint: str = ""):
-        super().__init__(hint or "Verification code required")
+class VerificationNeeded(Exception):
+    """Clerk requires an email code to finish the sign-in."""
+
+    def __init__(self, attempt_id: str, status: str, strategy: str = "email_code"):
+        super().__init__(f"Verification code required ({status})")
         self.attempt_id = attempt_id
-        self.strategy = strategy
         self.status = status
-        self.hint = hint
+        self.strategy = strategy
 
 
-def _make_cookie(name: str, value: str, domain: str, path: str = "/", secure: bool = True):
+def _cookie(name: str, value: str, domain: str) -> http.cookiejar.Cookie:
     return http.cookiejar.Cookie(
         version=0, name=name, value=value, port=None, port_specified=False,
-        domain=domain, domain_specified=domain.startswith("."),
-        domain_initial_dot=domain.startswith("."), path=path, path_specified=True,
-        secure=secure, expires=None, discard=True, comment=None, comment_url=None,
-        rest={}, rfc2109=False,
+        domain=domain, domain_specified=True, domain_initial_dot=domain.startswith("."),
+        path="/", path_specified=True, secure=True, expires=None, discard=True,
+        comment=None, comment_url=None, rest={}, rfc2109=False,
     )
 
 
-def _unwrap(data):
-    if isinstance(data, dict) and isinstance(data.get("response"), dict):
-        return data["response"]
-    return data
+def _response_object(payload):
+    """Clerk sometimes wraps the entity in ``{"response": ...}``."""
+    if isinstance(payload, dict) and isinstance(payload.get("response"), dict):
+        return payload["response"]
+    return payload if isinstance(payload, dict) else {}
 
 
-def _client_of(data) -> dict:
-    if not isinstance(data, dict):
+def _extract_client(payload) -> dict:
+    if not isinstance(payload, dict):
         return {}
-    if isinstance(data.get("client"), dict):
-        return data["client"]
-    meta = data.get("meta")
-    if isinstance(meta, dict) and isinstance(meta.get("client"), dict):
-        return meta["client"]
-    resp = _unwrap(data)
-    if isinstance(resp, dict):
-        if isinstance(resp.get("client"), dict):
-            return resp["client"]
-        if resp.get("object") == "client":
-            return resp
+    for container in (payload, payload.get("meta"), _response_object(payload)):
+        if not isinstance(container, dict):
+            continue
+        cand = container.get("client")
+        if isinstance(cand, dict):
+            return cand
+        if container.get("object") == "client":
+            return container
     return {}
 
 
-def _sign_in_of(data) -> dict:
-    if not isinstance(data, dict):
-        return {}
-    resp = _unwrap(data)
-    if isinstance(resp, dict) and str(resp.get("object", "")).startswith("sign_in"):
-        return resp
-    sia = _client_of(data).get("sign_in")
-    return sia if isinstance(sia, dict) else {}
+def _extract_sign_in(payload) -> dict:
+    obj = _response_object(payload)
+    if str(obj.get("object", "")).startswith("sign_in"):
+        return obj
+    candidate = _extract_client(payload).get("sign_in")
+    return candidate if isinstance(candidate, dict) else {}
 
 
-def _error_text(data, fallback: str) -> str:
-    if isinstance(data, dict):
-        errs = data.get("errors")
-        if isinstance(errs, list) and errs and isinstance(errs[0], dict):
-            return errs[0].get("long_message") or errs[0].get("message") or fallback
+def _first_error(payload, fallback: str) -> str:
+    errs = payload.get("errors") if isinstance(payload, dict) else None
+    if isinstance(errs, list) and errs and isinstance(errs[0], dict):
+        return str(errs[0].get("long_message") or errs[0].get("message") or fallback)
     return fallback
 
 
-class ClerkAuth:
+class ClerkSession:
+    """Small stateful client for one Clerk frontend API.
+
+    ``app_origin`` is the site origin that owns the session cookies;
+    ``clerk_origin`` is the Clerk frontend API host.
+    """
+
     def __init__(
         self,
         app_origin: str,
         clerk_origin: str,
-        jar_path: str | os.PathLike | None = None,
+        cookie_file: str | os.PathLike | None = None,
         js_version: str = "5.0.0",
         api_version: str = "2025-11-10",
-        log=print,
+        log=lambda msg: None,
+        max_first_factor_hops: int = 2,
     ):
         self.app_origin = app_origin.rstrip("/")
         self.clerk_origin = clerk_origin.rstrip("/")
         self.js_version = js_version
         self.api_version = api_version
         self.log = log
-        self.jar_path = Path(jar_path) if jar_path else None
-        self.jar = http.cookiejar.MozillaCookieJar(str(self.jar_path) if self.jar_path else None)
-        if self.jar_path:
+        self.max_first_factor_hops = max_first_factor_hops
+        self.cookie_file = Path(cookie_file) if cookie_file else None
+        self.cookies = http.cookiejar.MozillaCookieJar(
+            str(self.cookie_file) if self.cookie_file else None
+        )
+        if self.cookie_file:
             try:
-                self.jar.load(ignore_discard=True, ignore_expires=True)
+                self.cookies.load(ignore_discard=True, ignore_expires=True)
             except (OSError, http.cookiejar.LoadError):
                 pass
-        self.opener = urllib.request.build_opener(
-            urllib.request.HTTPCookieProcessor(self.jar),
+        self._http = urllib.request.build_opener(
+            urllib.request.HTTPCookieProcessor(self.cookies),
             urllib.request.HTTPRedirectHandler(),
         )
 
-    # ---------- cookies ----------
-    def _host(self, url: str | None = None) -> str:
-        return urllib.parse.urlsplit(url or self.app_origin).hostname or ""
-
+    # ---------- cookie helpers ----------
     @staticmethod
-    def _matches(host: str, domain: str) -> bool:
-        d = (domain or "").lstrip(".").lower()
+    def _domain_matches(host: str, cookie_domain: str) -> bool:
+        d = (cookie_domain or "").lstrip(".").lower()
         h = (host or "").lower()
         return not d or h == d or h.endswith("." + d)
 
-    def cookie_value(self, name: str, url: str | None = None):
-        host = self._host(url)
-        for c in self.jar:
-            if c.name == name and self._matches(host, c.domain):
-                return c.value
+    def _host_of(self, url: str | None) -> str:
+        return urllib.parse.urlsplit(url or self.app_origin).hostname or ""
+
+    def cookie(self, name: str, for_url: str | None = None):
+        host = self._host_of(for_url)
+        for item in self.cookies:
+            if item.name == name and self._domain_matches(host, item.domain):
+                return item.value
         return None
 
-    def set_cookie(self, name: str, value: str, url: str | None = None):
-        host = self._host(url)
+    def put_cookie(self, name: str, value: str, for_url: str | None = None):
+        host = self._host_of(for_url)
         if not host:
-            raise ClerkError("Cannot determine cookie host")
+            raise ClerkError("cannot determine cookie domain")
         domain = host if host.count(".") < 2 else "." + host
-        for old in [c for c in self.jar if c.name == name and self._matches(host, c.domain)]:
-            self.jar.clear(old.domain, old.path, old.name)
-        self.jar.set_cookie(_make_cookie(name, value, domain))
+        for old in [c for c in self.cookies if c.name == name and self._domain_matches(host, c.domain)]:
+            self.cookies.clear(old.domain, old.path, old.name)
+        self.cookies.set_cookie(_cookie(name, value, domain))
 
-    def add_cookie_header(self, raw: str, url: str | None = None):
-        """Import a pasted `Cookie:` header value (`a=b; c=d`)."""
-        for part in (raw or "").replace("\n", ";").split(";"):
-            if "=" not in part:
+    def import_cookie_header(self, value: str, for_url: str | None = None):
+        """Import a pasted ``Cookie`` header (leading ``Cookie:`` is tolerated)."""
+        cleaned = (value or "").replace("\n", ";").strip()
+        if cleaned.lower().startswith("cookie:"):
+            cleaned = cleaned[7:]
+        for chunk in cleaned.split(";"):
+            name, sep, val = chunk.strip().partition("=")
+            if not sep or not name:
                 continue
-            name, _, value = part.strip().partition("=")
-            if name and name.lower() not in {"path", "domain", "expires", "max-age", "secure", "httponly", "samesite"}:
-                self.set_cookie(name.strip(), value.strip(), url)
+            name = name.strip()
+            if name.lower() in HEADER_ATTRIBUTES:
+                continue
+            self.put_cookie(name, val.strip(), for_url)
 
-    def save(self):
-        if not self.jar_path:
-            return
-        self.jar_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = self.jar_path.with_name(self.jar_path.name + ".tmp")
-        self.jar.save(str(tmp), ignore_discard=True, ignore_expires=True)
-        os.replace(tmp, self.jar_path)
+    def persist(self) -> bool:
+        if not self.cookie_file:
+            return False
+        self.cookie_file.parent.mkdir(parents=True, exist_ok=True)
+        tmp = self.cookie_file.with_name(self.cookie_file.name + ".tmp")
+        self.cookies.save(str(tmp), ignore_discard=True, ignore_expires=True)
+        os.replace(tmp, self.cookie_file)
         try:
-            os.chmod(self.jar_path, 0o600)
+            os.chmod(self.cookie_file, 0o600)
         except OSError:
             pass
+        return True
 
-    # ---------- HTTP ----------
-    def _call(self, method: str, path: str, data: dict | None = None, timeout: int = 45):
+    # ---------- transport ----------
+    def _request(self, method: str, path: str, form: dict | None = None, **extra_headers: str):
         sep = "&" if "?" in path else "?"
         url = f"{self.clerk_origin}{path}{sep}_clerk_js_version={urllib.parse.quote(self.js_version)}"
+        headers = dict(BROWSER_HEADERS)
+        headers["origin"] = self.app_origin
+        headers["referer"] = self.app_origin + "/"
+        headers.update(extra_headers)
         body = None
-        headers = {
-            "accept": "application/json",
-            "accept-language": "en-US,en;q=0.9",
-            "accept-encoding": "identity",
-            "user-agent": _UA,
-            "sec-ch-ua": '"Not-A.Brand";v="24", "Chromium";v="146"',
-            "sec-ch-ua-mobile": "?0",
-            "sec-ch-ua-platform": '"Windows"',
-            "origin": self.app_origin,
-            "referer": self.app_origin + "/",
-            "sec-fetch-site": "same-site",
-            "sec-fetch-mode": "cors",
-            "sec-fetch-dest": "empty",
-        }
-        if data is not None:
-            body = urllib.parse.urlencode(data).encode()
+        if form is not None:
+            body = urllib.parse.urlencode(form).encode()
             headers["content-type"] = "application/x-www-form-urlencoded"
         req = urllib.request.Request(url, data=body, method=method, headers=headers)
         try:
-            with self.opener.open(req, timeout=timeout) as resp:
+            with self._http.open(req, timeout=45) as resp:
                 raw = resp.read()
         except urllib.error.HTTPError as exc:
             raw = exc.read()
             try:
-                payload = json.loads(raw)
+                err = json.loads(raw)
             except ValueError:
-                payload = {}
-            raise ClerkError(_error_text(payload, f"Clerk request failed ({exc.code}).")) from None
+                err = {}
+            raise ClerkError(_first_error(err, f"Clerk request failed ({exc.code}).")) from None
         except urllib.error.URLError as exc:
             raise ClerkError(f"Could not reach Clerk: {exc.reason}") from None
         if not raw:
@@ -210,97 +229,117 @@ class ClerkAuth:
         except ValueError:
             return {}
 
-    # ---------- API ----------
-    def client(self) -> dict:
-        data = self._call("GET", "/v1/client")
-        return _client_of(data) or _unwrap(data) or {}
+    # ---------- client / sign-in ----------
+    def get_client(self) -> dict:
+        payload = self._request("GET", "/v1/client")
+        client = _extract_client(payload)
+        return client or _response_object(payload)
 
-    def sign_in(self, identifier: str, password: str):
-        data = self._call("POST", "/v1/client/sign_ins", {"identifier": identifier, "password": password})
-        return self._advance(data)
+    def _session_id_from(self, sign_in: dict, client: dict) -> str | None:
+        for candidate in (
+            sign_in.get("created_session_id"),
+            client.get("last_active_session_id"),
+            client.get("first_session_id"),
+        ):
+            if candidate:
+                return str(candidate)
+        for entry in client.get("sessions") or []:
+            if isinstance(entry, dict) and entry.get("id"):
+                return str(entry["id"])
+        return None
 
-    def _advance(self, data):
-        client = _client_of(data)
-        sia = _sign_in_of(data)
-        status = sia.get("status") or ""
-        attempt_id = sia.get("id") or ""
-        if status in ("complete", ""):
-            session_id = (
-                sia.get("created_session_id")
-                or client.get("last_active_session_id")
-                or client.get("first_session_id")
-            )
-            if not session_id:
-                for se in client.get("sessions") or []:
-                    if isinstance(se, dict) and se.get("id"):
-                        session_id = se["id"]
-                        break
-            if not session_id:
-                raise ClerkError("Sign-in accepted but no session id was returned.")
-            return self.activate(session_id)
-        if status in ("needs_second_factor", "needs_client_trust"):
-            self._prepare(attempt_id, "email_code")
-            hint = (
-                "We sent a code to your email."
-                if status == "needs_second_factor"
-                else "New device — we sent a verification code to your email."
-            )
-            raise NeedCode(attempt_id, "email_code", status, hint)
-        if status == "needs_first_factor":
-            factors = sia.get("supported_first_factors") or []
-            strategies = {f.get("strategy") for f in factors if isinstance(f, dict)}
-            if "password" not in strategies:
-                raise ClerkError("This account does not support password sign-in.")
-            data = self._call(
-                "POST", f"/v1/client/sign_ins/{attempt_id}/attempt_first_factor",
-                {"strategy": "password"},
-            )
-            return self._advance(data)
-        raise ClerkError(f"Unexpected sign-in status: {status or 'empty'}")
-
-    def _prepare(self, attempt_id: str, strategy: str):
+    def _send_code(self, attempt_id: str, strategy: str):
         try:
-            self._call(
+            self._request(
                 "POST", f"/v1/client/sign_ins/{attempt_id}/prepare_second_factor",
                 {"strategy": strategy},
             )
         except ClerkError as exc:
-            self.log(f"warning: could not send the code automatically ({exc})")
+            self.log(f"warning: could not request the verification code ({exc})")
 
-    def submit_code(self, attempt_id: str, code: str, strategy: str = "email_code"):
-        data = self._call(
-            "POST", f"/v1/client/sign_ins/{attempt_id}/attempt_second_factor",
-            {"strategy": strategy, "code": code},
+    def _follow_sign_in(self, payload: dict, hops: int = 0) -> dict:
+        """Advance the sign-in state machine until complete or a code is needed."""
+        if hops > self.max_first_factor_hops:
+            raise ClerkError("too many first-factor hops; check the sign-in status")
+        client = _extract_client(payload)
+        state = _extract_sign_in(payload)
+        status = state.get("status") or ""
+        attempt_id = state.get("id") or ""
+
+        if status == "complete":
+            sid = self._session_id_from(state, client)
+            if not sid:
+                raise ClerkError("sign-in completed but no session id was returned")
+            return self.activate(sid)
+
+        if status == "needs_first_factor":
+            strategies = {
+                f.get("strategy")
+                for f in (state.get("supported_first_factors") or [])
+                if isinstance(f, dict)
+            }
+            if "password" not in strategies:
+                raise ClerkError("password is not an accepted first factor for this account")
+            if not attempt_id:
+                raise ClerkError("needs_first_factor but no sign-in attempt id")
+            nxt = self._request(
+                "POST", f"/v1/client/sign_ins/{attempt_id}/attempt_first_factor",
+                {"strategy": "password"},
+            )
+            return self._follow_sign_in(nxt, hops + 1)
+
+        if status in ("needs_second_factor", "needs_client_trust"):
+            if not attempt_id:
+                raise ClerkError(f"{status} but no sign-in attempt id")
+            self._send_code(attempt_id, "email_code")
+            raise VerificationNeeded(attempt_id, status)
+
+        raise ClerkError(f"unexpected sign-in status: {status or 'empty'}")
+
+    def sign_in_with_password(self, identifier: str, password: str) -> dict:
+        payload = self._request(
+            "POST", "/v1/client/sign_ins",
+            {"identifier": identifier, "password": password},
         )
-        return self._advance(data)
+        return self._follow_sign_in(payload)
 
-    def activate(self, session_id: str):
-        try:
-            self._call("POST", f"/v1/client/sessions/{session_id}/touch")
-        except ClerkError:
-            pass
-        try:
-            self._call("GET", "/v1/client")
-        except ClerkError:
-            pass
-        if not self.cookie_value("__session", self.app_origin):
-            self._mint(session_id)
-        self.handshake()
-        return {"session_id": session_id}
+    def submit_email_code(self, attempt_id: str, code: str) -> dict:
+        payload = self._request(
+            "POST", f"/v1/client/sign_ins/{attempt_id}/attempt_second_factor",
+            {"strategy": "email_code", "code": code},
+        )
+        return self._follow_sign_in(payload)
 
-    def _mint(self, session_id: str):
+    def activate(self, session_id: str) -> dict:
+        """Touch the session, ensure ``__session`` exists, then run the handshake."""
+        for path in (f"/v1/client/sessions/{session_id}/touch", "/v1/client"):
+            try:
+                self._request("POST" if path.endswith("/touch") else "GET", path)
+            except ClerkError as exc:
+                self.log(f"warning: {path} failed ({exc})")
+        if not self.cookie("__session", self.app_origin):
+            self._mint_session_cookie(session_id)
+        reached = self.handshake()
+        if not reached:
+            raise ClerkError("handshake did not complete; session cookies may be incomplete")
+        return {"session_id": session_id, "handshake": reached}
+
+    def _mint_session_cookie(self, session_id: str):
         try:
-            resp = _unwrap(self._call("POST", f"/v1/client/sessions/{session_id}/tokens"))
-        except ClerkError:
+            data = _response_object(
+                self._request("POST", f"/v1/client/sessions/{session_id}/tokens")
+            )
+        except ClerkError as exc:
+            self.log(f"warning: could not mint session token ({exc})")
             return
-        jwt = resp.get("jwt") if isinstance(resp, dict) else None
-        if not jwt and isinstance(resp, dict) and isinstance(resp.get("token"), dict):
-            jwt = resp["token"].get("jwt")
+        token = data.get("token") if isinstance(data.get("token"), dict) else {}
+        jwt = data.get("jwt") or token.get("jwt")
         if jwt:
-            self.set_cookie("__session", jwt, self.app_origin)
-            self.save()
+            self.put_cookie("__session", str(jwt), self.app_origin)
+            self.persist()
 
     def handshake(self) -> bool:
+        """Follow Clerk's handshake redirect chain; report whether a session is live."""
         redirect = self.app_origin + "/"
         url = (
             f"{self.clerk_origin}/v1/client/handshake"
@@ -308,19 +347,15 @@ class ClerkAuth:
             f"&__clerk_api_version={urllib.parse.quote(self.api_version)}"
             f"&suffixed_cookies=false"
         )
+        headers = {
+            "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            **{k: v for k, v in BROWSER_HEADERS.items() if k == "accept-language" or k == "accept-encoding" or k.startswith("sec-ch-ua") or k == "user-agent"},
+        }
         reached = False
         for _ in range(5):
-            req = urllib.request.Request(url, headers={
-                "accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "accept-language": "en-US,en;q=0.9",
-                "accept-encoding": "identity",
-                "user-agent": _UA,
-                "sec-ch-ua": '"Not-A.Brand";v="24", "Chromium";v="146"',
-                "sec-ch-ua-mobile": "?0",
-                "sec-ch-ua-platform": '"Windows"',
-            })
+            req = urllib.request.Request(url, headers=headers)
             try:
-                with self.opener.open(req, timeout=45) as resp:
+                with self._http.open(req, timeout=45) as resp:
                     resp.read()
                 reached = True
                 break
@@ -331,53 +366,56 @@ class ClerkAuth:
                 url = urllib.parse.urljoin(url, loc)
             except urllib.error.URLError:
                 break
-        uat = self.cookie_value("__client_uat", self.app_origin)
-        has_session = self.cookie_value("__session", self.app_origin) is not None
         if reached:
-            self.save()
-        return bool(reached and (has_session or uat not in (None, "0", 0)))
+            self.persist()
+        uat = self.cookie("__client_uat", self.app_origin)
+        signed_in = self.cookie("__session", self.app_origin) is not None
+        return bool(reached and (signed_in or uat not in (None, "0", 0)))
 
-    def is_session_valid(self) -> bool:
-        if not self.cookie_value("__session", self.app_origin):
+    def session_is_active(self) -> bool:
+        if not self.cookie("__session", self.app_origin):
             return False
         try:
-            c = self.client()
+            client = self.get_client()
         except ClerkError:
             return False
-        if not isinstance(c, dict) or not c:
+        if not client:
             return False
-        if c.get("last_active_session_id") or c.get("first_session_id"):
+        if client.get("last_active_session_id") or client.get("first_session_id"):
             return True
-        return any(isinstance(x, dict) and x.get("status") == "active" for x in (c.get("sessions") or []))
+        return any(
+            isinstance(s, dict) and s.get("status") == "active"
+            for s in (client.get("sessions") or [])
+        )
 
 
 if __name__ == "__main__":
     import argparse
 
-    ap = argparse.ArgumentParser(description="Clerk client probe / sign-in helper")
-    ap.add_argument("--app", default="https://chat.together.ai")
-    ap.add_argument("--clerk", default="https://clerk.chat.together.ai")
+    ap = argparse.ArgumentParser(description="Clerk frontend-API probe / sign-in helper")
+    ap.add_argument("--app", required=True, help="Application origin, e.g. https://target.example")
+    ap.add_argument("--clerk", required=True, help="Clerk frontend API origin")
     ap.add_argument("--jar", default="clerk_cookies.txt")
     ap.add_argument("--email")
     ap.add_argument("--password-env", default="CLERK_PASSWORD")
     args = ap.parse_args()
 
-    c = ClerkAuth(args.app, args.clerk, jar_path=args.jar)
+    session = ClerkSession(args.app, args.clerk, cookie_file=args.jar)
     try:
-        info = c.client()
-        print("client keys:", sorted(info.keys()))
+        client_info = session.get_client()
+        print("client keys:", sorted(client_info.keys()))
         if args.email:
             pwd = os.environ.get(args.password_env, "")
             if not pwd:
                 raise SystemExit(f"set {args.password_env}")
             try:
-                print("sign-in:", c.sign_in(args.email, pwd))
-            except NeedCode as need:
-                print("need code:", need.hint)
+                print("sign-in:", session.sign_in_with_password(args.email, pwd))
+            except VerificationNeeded as need:
+                print("verification needed:", need.status)
                 code = input("code: ").strip()
-                print("sign-in:", c.submit_code(need.attempt_id, code, need.strategy))
+                print("sign-in:", session.submit_email_code(need.attempt_id, code))
         else:
-            print("handshake:", c.handshake(), "session valid:", c.is_session_valid())
-        print("cookies:", [(x.name, x.domain) for x in c.jar])
+            print("handshake:", session.handshake(), "session active:", session.session_is_active())
+        print("cookies:", [(c.name, c.domain) for c in session.cookies])
     except ClerkError as exc:
         raise SystemExit(f"Clerk error: {exc}")

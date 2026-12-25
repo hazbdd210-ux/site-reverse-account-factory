@@ -6,8 +6,12 @@ read-only probe of an audited third-party CLI against `chat.together.ai` on
 **2026-12-25**. A working generic client is in `assets/templates/clerk_auth.py`.
 
 Labels: **[LIVE]** = observed in read-only probe/browser capture; **[CODE]** = read from the
-reviewed script, not exercised with credentials; **[TEMPLATE]** = tested in
+audited script, not exercised with credentials; **[TEMPLATE]** = tested in
 `assets/templates/clerk_auth.py`.
+
+> The audited CLI is untrusted third-party code. The template in this skill is derived from
+> the **documented protocol** (endpoints, cookie names, status values), not from its source
+> text; reimplement from the tables below rather than copying functions out of that script.
 
 > `_clerk_js_version` and `__clerk_api_version` are target/SDK-specific. Confirm from the
 > site bundle (`clerk.browser.js`, `__clerk_js_version`) or DevTools before hardcoding.
@@ -78,23 +82,24 @@ fields `status`, `id`, `created_session_id`, `supported_first_factors`.
 
 ```
 POST sign_ins {identifier, password}
-  ├─ status in ("complete", "")        → pick session id → activate()
+  ├─ status == "complete"              → pick session id → activate()
+  ├─ status == ""                      → unexpected (the CLI treated it as success; don't)
   ├─ status == "needs_first_factor"    → require "password" in supported_first_factors,
   │                                       POST attempt_first_factor {strategy:password}, loop
   ├─ status == "needs_second_factor"   → POST prepare_second_factor {strategy:email_code}
-  │                                       raise NeedCode(id, "email_code", status)
-  ├─ status == "needs_client_trust"    → same prepare (new-device hint), raise NeedCode
+  │                                       signal that an email code is required
+  ├─ status == "needs_client_trust"    → same prepare (new-device hint), signal code required
   └─ anything else                     → error "Unexpected sign-in status"
 ```
 
 - **Session id selection**: `sign_in.created_session_id` → `client.last_active_session_id` →
   `client.first_session_id` → first `client.sessions[].id`; if none, fail.
-- **NeedCode / OTP**: the CLI prompts interactively; non-interactive mode aborts. An account
+- **Email-code / OTP**: the CLI prompts interactively; non-interactive mode aborts. An account
   factory should replace the prompt with inbox polling and filter mail strictly by sender/
   subject for the target (shared temp inboxes receive unrelated codes; see
   `references/lessons-from-projects.md` protoface OTP race).
 - `prepare_second_factor` is best-effort: on failure the script logs a warning and still
-  raises `NeedCode`. It is called **before** the interactive prompt, so even a non-interactive
+  signals that a code is required. It is called **before** the interactive prompt, so even a non-interactive
   login attempt can send an OTP email before aborting — only call it when you can poll the inbox
   (automated factories should poll first / gate the prepare call). If no mail arrives, capture
   the real prepare call from network.
@@ -148,8 +153,9 @@ Signed-out `GET /v1/client?_clerk_js_version=5.0.0` keys **[LIVE]**: `captcha_by
 ## 7. Multi-account pattern (worth copying)
 
 - **Per-account cookie jar**: `session/accounts/<slug>/cookies.txt` + `meta.json`; slug =
-  lowercased email with non-alphanumerics collapsed to `_`, else `default`. Atomic writes
-  (`.tmp` + `os.replace`) and `chmod 0600`.
+  lowercased email with non-alphanumerics collapsed to `_`, else `default`. Cookie jars are
+  written atomically (`.tmp` + `os.replace`) and `chmod 0600`; index/metadata JSON in this
+  CLI is written directly (also use `.tmp` + `os.replace` in your own factory).
 - **Index**: `session/accounts.json` = `{active, accounts:[{slug, email, saved_at, cookies}]}`.
   Cookies live only in the per-account jar (`cookies` is a count). Legacy `session/cookies.txt`
   + `session.json` are migrated on first run.
@@ -187,12 +193,14 @@ activation tail) from network/bundle and document them with evidence.
 
 ## 9. Working client
 
-Use `assets/templates/clerk_auth.py` (clean-room). It implements:
-`ClerkAuth(app_origin, clerk_origin, jar_path=...)` with `client()`, `sign_in(identifier,
-password)`, `NeedCode` + `submit_code(attempt_id, code, strategy)`, `activate()`,
-`handshake()`, `is_session_valid()`, `set_cookie()`, `add_cookie_header()`, `save()`.
+Use `assets/templates/clerk_auth.py` (`ClerkSession`). It was written from the protocol
+above with a state-machine design of its own (not copied from the audited CLI) and implements:
+`ClerkSession(app_origin, clerk_origin, cookie_file=...)` with `get_client()`,
+`sign_in_with_password(identifier, password)`, `VerificationNeeded` +
+`submit_email_code(attempt_id, code)`, `activate()`, `handshake()`,
+`session_is_active()`, `put_cookie()`, `import_cookie_header()`, `persist()`.
 
-Live-tested on Termux and VPS (2026-12-25): `client()` returned the key list above;
+Live-tested on Termux and VPS (2026-12-25): `get_client()` returned the key list above;
 `handshake()` returned `False` signed out and left the cookie set (`__client`,
 `__client_uat=0`, suffixed twin, `__cf_bm`, `_cfuvid`; VPS also `__clerk_handshake`).
 Sign-in/OTP/tokens paths are **[CODE]**-derived and untested with credentials.

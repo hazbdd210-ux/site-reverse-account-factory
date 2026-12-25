@@ -12,13 +12,12 @@ POST /request-challenge returned 204 and `_vcrcs` was set on the target host.
 
 Usage:
   python vercel_clearance.py --url https://example.com/ --out cookies.json
-  python vercel_clearance.py --url https://example.com/ \
-      --executable /root/.cache/ms-playwright/chromium-1248/chrome-linux64/chrome
+  python vercel_clearance.py --url https://example.com/ --executable /path/to/chrome
 
 Notes:
   * No values are printed by default (cookie names/domains only). `--out` writes
-    the full cookie list with mode 0600. `--print-cookie-header` prints
-    `name=value; ...` for the clearance cookie only.
+    the full cookie list as JSON with mode 0600. `--print-cookie-header` prints
+    the single clearance cookie as `name=value`.
   * Playwright revision mismatch: if Playwright expects chromium-1260 but only
     chromium-1248 exists, pass --executable (or set PLAYWRIGHT_CHROMIUM_EXECUTABLE),
     or symlink the revision directory.

@@ -1,6 +1,6 @@
 # Hidden browser engine for Kasada-protected SPA chat (Playwright + SSE capture)
 
-Observed on `chat.together.ai` (2026-12-25) while auditing a user-supplied single-file CLI. All code below is an independent clean-room rewrite for this skill (no verbatim code, no secrets/cookies). Use only with accounts you own or are authorized to automate.
+Observed on `chat.together.ai` (2026-12-25) while auditing a user-supplied single-file CLI. The snippets below are protocol/behavior notes and independent outlines; do not copy code from the audited third-party script. Use only with accounts you own or are authorized to automate.
 
 Status labels: **[LIVE]** = exercised during the 2026-12-25 audit of `chat.together.ai`; **[CODE-ONLY]** = read from the script, not independently exercised; **[NOT TESTED]** = no credentials/conditions available.
 
@@ -83,13 +83,14 @@ No single capture mechanism is sufficient; combine a page fetch hook, Playwright
 
 ### Layer 1 — page fetch hook + exposed Python callback
 
-Expose `window.__capture_sse` with `page.expose_function`, then install the init script with `page.add_init_script` before navigation. The hook wraps `window.fetch`, checks the request body for `options.task === "chat"`, clones the response, reads its stream, and forwards newline-framed `data:` payloads (or bare JSON lines) to Python. It never consumes the page's own stream, and failures are swallowed so chat still works. **[CODE-ONLY]** for the script internals; a generic URL-matched version is shipped as `assets/templates/sse_fetch_hook.js` and was **live-tested** 2026-12-25: 57 SSE events captured on a guest chat, answer text reconstructed from `choices[].delta.content` **[LIVE]**.
+Expose `window.__sse_emit` with `page.expose_function`, then install the init script with `page.add_init_script` before navigation. The hook wraps `window.fetch`, checks the request URL against `URL_INCLUDES` (default `["/api/chat-completion"]`), clones the response, reads its stream, and forwards newline-framed `data:` payloads (or bare JSON lines) to Python as a JSON string: `{url, type:"data", data}` per line, `{url, type:"status", status}` on non-2xx, and `{url, type:"end"}` when the stream finishes. It never consumes the page's own stream, and failures are swallowed so chat still works. **[CODE-ONLY]** for the script internals; a generic URL-matched version is shipped as `assets/templates/sse_fetch_hook.js` and was **live-tested** 2026-12-25: 57 SSE events captured on a guest chat, answer text reconstructed from `choices[].delta.content` **[LIVE]**.
 
 ```js
+// Task-scoped variant of assets/templates/sse_fetch_hook.js; uses the same __sse_emit callback.
 (() => {
   if (window.__sseTap) return; window.__sseTap = true;
   const orig = window.fetch.bind(window);
-  const emit = (o) => { try { window.__capture_sse?.(JSON.stringify(o)); } catch {} };
+  const emit = (o) => { try { window.__sse_emit?.(JSON.stringify(o)); } catch {} };
   window.fetch = async (input, init) => {
     let task = "";
     try {
@@ -122,7 +123,7 @@ Expose `window.__capture_sse` with `page.expose_function`, then install the init
 
 ### Layer 2 — Playwright response listener
 
-`page.on("response")` queues any response whose URL contains `chat-completion`. Filter queued requests by parsing `request.post_data` JSON and checking `options.task == "chat"`. Then read status and `resp.text()` once: status 404 with saved token → stale-token recovery; other non-200 → error with `HTTP <status>` + 160-char snippet (404 without token = Kasada block); 200 → parse, and skip tool-only responses while continuing to wait. `resp.text()` may fail on an interrupted stream; fall back to the hook buffer and DOM. **[CODE-ONLY]**
+`page.on("response")` queues any response whose URL contains `chat-completion`. Filter queued requests by parsing `request.post_data` JSON and checking `options.task == "chat"`. Then read status and `resp.text()` once: status 404 with saved token → stale-token recovery; other non-200 → error with `HTTP <status>` + 160-char snippet (404 without token = Kasada block); 200 → parse, and continue waiting while a response contains only tool calls (its content is discarded, not merged). `resp.text()` may fail on an interrupted stream; fall back to the hook buffer and DOM. **[CODE-ONLY]**
 
 ### Layer 3 — DOM fallback
 
@@ -133,7 +134,12 @@ Read the last `[data-testid="message-box"]` `innerText` (skip boxes containing "
 - Bulk `_parse_reply(raw)` accepts either a single JSON response (`choices[].message`/`delta`) or SSE lines. Ignore blanks, `event:`, `id:`, `:` comments; strip `data:`; stop at `[DONE]`; unparseable chunks go into a text buffer used as fallback content.
 - Also accepts AI-SDK style `{"type":"text-delta","delta":{"text":"..."}}` (or `delta` as string).
 - OpenAI fields: `choices[].delta` or `.message`; `reasoning_content` (fallback `reasoning`); `content`; `tool_calls[].function.name/arguments` aggregated by `tool_calls[].index`; `finish_reason`.
-- Incremental `_sse_line(p)` mirrors this, starting a new "cycle" when the previous one is done, and emits `cycle`, `reasoning`, `content`, `search`, `sources`, `end`. `_Stream` renders live events (reasoning, content, tool/search labels, sources), resets its answer/reasoning flags each cycle, and deduplicates sources; `.finish()` prints the final result when no stream arrived.
+- Incremental `_sse_line(p)` handles OpenAI `choices[].delta` (`reasoning_content`, `content`,
+  `tool_calls`, `finish_reason`) and AI-SDK `{"type":"text-delta","delta":{"text":"..."}}`
+  (or `delta` as a string), starting a new "cycle" when the previous one is done, and emits
+  `cycle`, `reasoning`, `content`, `search`, `sources`, `end`. `_Stream` renders live events
+  (reasoning, content, tool/search labels, sources), resets its answer/reasoning flags each
+  cycle, and deduplicates sources; `.finish()` prints the final result when no stream arrived.
 - **Sources**: scan `role == "tool"` messages in the captured request body with `r'Source\s*\[(\d+)[^\n]*\n+\s*Title:\s*(.+?)\s*\n+\s*URL:\s*(\S+)'`, dedupe by URL, emit new items. Assistant text is **not** scanned. Guest reply without search had `searches: [], sources: []` **[LIVE]**.
 - Result merge: response content/reasoning → last SSE cycle for missing fields → DOM content if content is empty and reasoning absent → error "Got HTTP 200 but could not extract the text."
 
@@ -154,6 +160,10 @@ Tool calls emit a search item from `q`, `query`, `url`, `urls`, or all args JSON
 
 These selectors are **brittle**: `data-testid` names are unversioned SPA internals, listbox scrolling is virtualized, and labels include variants like `DeepSeek V4.1 Flash (1214)` vs `DeepSeek V4.1 Flash`. Re-verify after site deploys; keep timeouts and clear errors. **[CODE-ONLY]** unless marked.
 
+- **Preflight**: the audited CLI calls `Session.prime()` before `Engine.start()` — a plain HTTP
+  GET with full Chrome-like headers to fetch HTML and, on challenged IPs, try to obtain clearance
+  before launching Chromium. On a residential IP it returned HTTP 200 / 103,509 B / no cookies;
+  on a VPS IP it got a challenge and rejected the local solver. **[LIVE]**
 - **Readiness**: `_wait_ready(timeout=45)` polls for the prompt textarea every 700 ms; `_open()` does `goto` (`domcontentloaded`, 90 s), waits ready, then settles 1.8 s. Up to 3 attempts; between attempts call `_refresh_clearance()` (`force_clearance` then inject `_vcrcs`). **[LIVE]** browser load; **[CODE-ONLY]** fallback flow.
 - **Hydration**: `_wait_hydrated(timeout=40)` checks React attached props/handlers on the visible textarea (or nearest form): `Object.keys(el).some(k => k.startsWith("__reactProps") || k.startsWith("__reactFiber"))`, polling every 300 ms. Filling before hydration silently loses input. **[CODE-ONLY]**
 - **Credits**: `_check_credits()` raises when the visible textarea is disabled — "message credits are used up — the site disabled the input box (default package = 0)". Call before composing and before blaming the model selector. No credits API is used. **[CODE-ONLY]**
@@ -164,7 +174,7 @@ These selectors are **brittle**: `data-testid` names are unversioned SPA interna
 
 1. Wait idle (up to 60 s), settle 500 ms, clear pending responses / SSE / searches / sources.
 2. Hydration wait → credit check → click/fill visible textarea → 300 ms → submit.
-3. Poll every 300 ms. On a new chat response: 404 + saved token + first time → stale-token recovery (Section 3), reset counters/deadline and recompose once; other non-200 → HTTP error; 200 → parse, record and skip tool-only responses, return the first content/reasoning result.
+3. Poll every 300 ms. On a new chat response: 404 + saved token + first time → stale-token recovery (Section 3), reset counters/deadline and recompose once; other non-200 → HTTP error; 200 → parse, record and skip tool-only responses (any response containing named tool calls is discarded), return the first content/reasoning result.
 4. If no response was processed, the stop indicator is absent, and the retry timer passes: refill and submit again. First retry ~6 s, then every ~8 s, max **4** retries. **[CODE-ONLY]**
 5. Merge response / SSE / DOM; empty answer + reasoning → error.
 
@@ -175,7 +185,7 @@ These selectors are **brittle**: `data-testid` names are unversioned SPA interna
 - **Browser dependency is heavy**: Chromium downloads are large, Playwright on Termux/Android is unreliable or absent, and startup is seconds per process. Reuse one engine per session, close contexts/browsers reliably, and keep non-browser commands functional without Playwright. **[LIVE]** Termux missing Playwright/startup time.
 - **State & context**: reset `_selected` after any manual reload; clear `_pending` per request. A long-lived page keeps conversation state — reload/fresh page for `/new`; don't assume stateless completion.
 
-## 7. Clean-room Python Playwright outline
+## 7. Generic Python Playwright outline
 
 ```python
 import json, time
@@ -200,7 +210,7 @@ def run(cookies, kasada=None, text="Reply with exactly: OK"):
                                   viewport={"width": 1360, "height": 950})
         ctx.add_cookies(cookies)                    # cookies from your HTTP session
         page = ctx.new_page()
-        page.expose_function("__capture_sse", lambda p: None)  # append p to buffer
+        page.expose_function("__sse_emit", lambda p: None)  # append p to buffer
         page.add_init_script(HOOK)
 
         def route(rt):
@@ -223,6 +233,17 @@ def run(cookies, kasada=None, text="Reply with exactly: OK"):
     finally:
         browser.close(); pw.stop()
 ```
+
+### Env / CLI facts from the audited CLI **[CODE-ONLY]**
+
+- `TCHAT_SITE_URL` overrides the app origin (unvalidated scheme/host — see Section 3 scope warning);
+  `TCHAT_SESSION_DIR` overrides the session directory; `TCHAT_KASADA_TOKEN` supplies the optional
+  `x-is-human` token.
+- CLI subcommands: `login`, `accounts list|add|use|remove`, `models`, `ask`, `chat`, `info`, `logout`.
+  `models` requires login; `info` labels Kasada as "automatic" optimistically even though injection
+  only happens if a token is configured.
+- Credentials: `TCHAT_EMAIL` / `TCHAT_PASSWORD` env vars, `--password-env`, or interactive prompt;
+  OTP requires an interactive TTY.
 
 ## 8. Verified vs code-only summary
 

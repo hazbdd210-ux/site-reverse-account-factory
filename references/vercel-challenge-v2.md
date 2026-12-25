@@ -49,8 +49,9 @@ The base64 payload (194 bytes when `rounds=3`) splits on `;` into **[live]**:
 | 5 | binary remainder | non-ASCII signature bytes (46 B in one capture) |
 
 The `prefix` / `target` names are the script's labels, not verified server semantics. The script splits
-with `maxsplit=4`, so it uses fields 0–4 and ignores the binary remainder. Field lengths may vary;
-treat everything except `2` and decimal rounds as opaque.
+with `maxsplit=4`, so fields 0–3 are separate (`prefix`=1, `target`=2, `rounds`=3) and field 4 holds
+the edge metadata followed by the remaining binary bytes; the table's index 5 applies only to a full
+split. Field lengths may vary; treat everything except `2` and decimal rounds as opaque.
 
 ## 3. Current protocol (v2, 2026-12-25)
 
@@ -132,11 +133,12 @@ treat everything except `2` and decimal rounds as opaque.
 6. **[live]** `_vcrcs` attributes from the VPS capture: `domain=chat.together.ai`, `path=/`,
    `httpOnly=true`, `secure=true`, `sameSite=None`, `expires ≈ issue + 58 min` (so clearance lasts
    about an hour; still refresh it on 429 rather than caching for a day).
-7. **Tested helper:** `assets/templates/vercel_clearance.py` wraps steps 1–3 (waits for `_vcrcs`,
-   writes cookies mode 0600, optional `--executable` for the Playwright revision mismatch, optional
-   `--print-cookie-header`). Live VPS run 2026-12-25: `ok:true`, `_vcrcs` found in ~1.0 s.
+7. **Tested helper:** `assets/templates/vercel_clearance.py` implements steps 1–3 (waits for `_vcrcs`,
+   writes cookies JSON mode 0600, optional `--executable` for the Playwright revision mismatch, optional
+   `--print-cookie-header` for the single clearance cookie; it does not export a Netscape jar). Live
+   VPS run 2026-12-25: `ok:true`, `_vcrcs` found in ~1.0 s.
 
-### Generic Playwright clearance snippet (clean-room)
+### Generic Playwright clearance snippet
 
 ```python
 # pip install playwright && python -m playwright install chromium
@@ -151,22 +153,27 @@ def browser_clearance(ready_selector=None, timeout_s=45, require_vcrcs=True):
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True,
             args=["--disable-blink-features=AutomationControlled"])
-        ctx = browser.new_context(user_agent=UA, locale="en-US",
-            timezone_id="UTC", viewport={"width": 1360, "height": 950})
-        page = ctx.new_page()
-        resp = page.goto(TARGET, wait_until="domcontentloaded", timeout=90000)
-        if resp:
-            print("initial:", resp.status, resp.headers.get("x-vercel-mitigated"))
-        vc, deadline = None, time.time() + timeout_s
-        while time.time() < deadline:
-            vc = next((c for c in ctx.cookies() if c["name"] == "_vcrcs"), None)
-            ready = ready_selector is None or page.locator(ready_selector).count() > 0
-            if vc and ready:
-                break
-            page.wait_for_timeout(500)
-        cookies = ctx.cookies()               # includes httpOnly cookies
-        Path("session").mkdir(exist_ok=True); ctx.storage_state(path="session/storage_state.json")
-        browser.close()
+        try:
+            ctx = browser.new_context(user_agent=UA, locale="en-US",
+                timezone_id="UTC", viewport={"width": 1360, "height": 950})
+            page = ctx.new_page()
+            try:
+                resp = page.goto(TARGET, wait_until="domcontentloaded", timeout=90000)
+                if resp:
+                    print("initial:", resp.status, resp.headers.get("x-vercel-mitigated"))
+            except Exception as exc:
+                print("goto warning (challenge may reload):", exc)
+            vc, deadline = None, time.time() + timeout_s
+            while time.time() < deadline:
+                vc = next((c for c in ctx.cookies() if c["name"] == "_vcrcs"), None)
+                ready = ready_selector is None or page.locator(ready_selector).count() > 0
+                if vc and ready:
+                    break
+                page.wait_for_timeout(500)
+            cookies = ctx.cookies()               # includes httpOnly cookies
+            Path("session").mkdir(exist_ok=True); ctx.storage_state(path="session/storage_state.json")
+        finally:
+            browser.close()
     if require_vcrcs and not vc:
         raise RuntimeError("no _vcrcs: challenge not cleared; check IP/UA/browser")
     return cookies
@@ -229,20 +236,20 @@ Cookie / snippet notes:
 | Challenge asset fetch | Live | JS 48,097 B; WASM 504,346 B; both `private, no-store, max-age=0` |
 | Script `Engine.start()` / guest send | VPS (Playwright) | start 3.7–3.9 s; guest reply OK in 1.8 s (login untested) |
 
-## 8. What to copy vs what NOT to copy from the audited CLI
+## 8. What to reimplement vs what NOT to copy from the audited CLI
 
 Source: user-supplied third-party single-file CLI (78,035 B, ~1,500 lines; audit
 copy kept outside the skill/repos; static audit found network hosts limited to `chat.together.ai`,
 `clerk.chat.together.ai`, and derived Vercel endpoints; no credential storage or obvious
-exfiltration). Treat it as untrusted third-party code; do not import/execute blindly.
+exfiltration). Treat it as untrusted third-party code; do not import/execute or copy code from
+it. Reimplement from the **protocol and behavior** described above instead.
 
-**Copy / adapt:** detection + single-retry shape (`Session.open`: on 403/429 inspect token header,
-drain body, retry once); token parser for diagnostics only (`_challenge_fields`, tolerant base64
-padding, never log values); cookie plumbing (`parse_cookie_header`, `load_cookie_spec` for raw/JSON/
-Netscape, `_make_cookie`, chmod 0600, `MozillaCookieJar` with `ignore_discard/expires`); browser-ready
-loop idea (`Engine._open` + `_wait_ready`) and realistic context settings (UA, locale, timezone,
-viewport, `--disable-blink-features=AutomationControlled`, bundled Chromium fallback); cookie
-injection shape (`_refresh_clearance`'s `add_cookies`), fed only with a browser-produced `_vcrcs`.
+**Reimplement from the protocol:** detection + single-retry shape (on 403/429 inspect the
+token header, drain the body, retry once); token parser for diagnostics only (tolerant base64
+padding, never log values); cookie plumbing (raw/JSON/Netscape import, chmod 0600,
+`MozillaCookieJar` with `ignore_discard/expires`); browser-ready loop idea and realistic context
+settings (UA, locale, timezone, viewport, `--disable-blink-features=AutomationControlled`,
+bundled Chromium fallback); cookie injection fed only with a browser-produced `_vcrcs`.
 
 **Do NOT copy:** `MULTIPLIERS`, `solve_challenge`, `challenge_headers`, `Session.solve`, and
 `force_clearance` as a solver/clearance producer (failed live: 400/705/708, no `_vcrcs`); the
