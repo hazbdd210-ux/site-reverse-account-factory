@@ -1,0 +1,19 @@
+SECURITY NOTE
+=============
+This repository contains the SANITIZED opencode-bridge bundle: source, service
+template, config template (placeholders), docs and test scripts.
+
+config.json is intentionally NOT included because it holds the real bridge
+auth_token and residential-proxy credentials. To run the bridge:
+
+    cp config.example.json config.json
+    chmod 600 config.json
+    # edit auth_token, proxy, project_id (and cwd/model if needed)
+
+bridge.mjs reads config.json from its own directory. Never commit, zip or share
+config.json.
+
+The example binds 127.0.0.1:5052 and GET /health is unauthenticated (it reports
+model list, caps, UA, session count). Keep the loopback bind or firewall port
+5052 on hosts with a public IP; every other route requires a non-empty auth_token
+(x-api-key / Authorization: Bearer). An empty auth_token disables auth entirely.

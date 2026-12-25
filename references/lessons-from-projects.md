@@ -860,3 +860,24 @@ third-party all-rights-reserved software):
   stored slugs are used unvalidated in paths/`rmtree`; `--password-env` accepts any env variable.
   No exfiltration/backdoor found: only Together/Clerk/Vercel hosts (plus normal page third-party
   scripts such as `_ga`, `__cf_bm`, `_cfuvid`).
+
+## opencode-bridge 2026-12-25 — live verdict, dead proxy, hardening
+
+- **Not unlimited**: `deepseek-v4.1-flash-free` works end-to-end (PONG, 1 MB
+  and 1,000,000-byte prompts, SSE, `tool_use`, `/health`, `/v1/models`,
+  `count_tokens` all 200), but the upstream still enforces 10 requests/SID +
+  40 requests/IP/~67 min, and `FreeUsageLimitError` locks both SID and IP.
+- **Dead residential proxy**: `proxy.op.wtf:58996` times out 3×10 s on sticky
+  and fails on rotating before `kind=direct` succeeds → ~32 s minimum latency;
+  all traffic funnels through the single VPS IP (direct opencode.ai ~0.4 s).
+  Exit-IP rotation needs a working replacement proxy.
+- **Hardening (deployed, repo `hazbdd210-ux/opencode-bridge` commit
+  `e268728`)**: omitted-tool rename in history `assistant.tool_calls` (prevents
+  raw Claude tool/property names tripping the shape gate), `rotating` transport
+  uses `freshStickyProxy()`, SHA-256 `safeEqual`, bounded error-body read,
+  `attempts` on network errors, `config.json` chmod 600.
+- **Topology**: Caddy terminates TLS for `46-62-152-43.sslip.io` →
+  `127.0.0.1:5052` (`flush_interval -1`, `encode zstd gzip`); live bridge still
+  binds `0.0.0.0:5052` with unauthenticated `/health` and no firewall.
+  Full report: `references/opencode-bridge-2026-12-25-verification.md`,
+  manual §16b: `references/opencode-bridge.md`.

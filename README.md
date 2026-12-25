@@ -10,7 +10,8 @@ REST/MCP/CLI bridges next to legacy/on-prem software without an API.
 ## Contents
 
 - [`SKILL.md`](SKILL.md) — skill entrypoint, pipeline, decision tree, bridge summary
-- [`references/opencode-bridge.md`](references/opencode-bridge.md) — complete opencode-bridge manual (topology, config, API, limits, translation, session ids, rotation chain, error mapping, gateway UA lanes/shape gates, quota semantics, Claude Code setup, code map, ops checklist)
+- [`references/opencode-bridge.md`](references/opencode-bridge.md) — complete opencode-bridge manual (topology, config, API, limits, translation, session ids, rotation chain, error mapping, gateway UA lanes/shape gates, quota semantics, Claude Code setup, code map, 2026-12-25 live verification/hardening, ops checklist)
+- [`references/opencode-bridge-2026-12-25-verification.md`](references/opencode-bridge-2026-12-25-verification.md) — 2026-12-25 live verdict (not unlimited), dead proxy diagnosis, hardening fixes and deployment
 - [`references/opencode-bridge-test-429.md`](references/opencode-bridge-test-429.md) — 429 → proxy rotation verification report (redacted)
 - [`references/opencode-bridge-test-quota.md`](references/opencode-bridge-test-quota.md) — per-IP vs global quota verdict report (history; per-SID 10-request wall established in the full investigation)
 - [`references/opencode-bridge-full-investigation-2026-12-22.md`](references/opencode-bridge-full-investigation-2026-12-22.md) — 10-phase empirical investigation: per-SID 10-request #11 wall, SID+IP quota lock, recovery lower bound, rate/ASN/model/direct tests, Claude Code behavior

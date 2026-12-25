@@ -188,7 +188,7 @@ See `/tmp/1m-hunt-results.md` for the full per-attempt tables. Headlines:
   rate_limit UI in any run (Test 3 under forced 429, Test 7 run 1 under the 429 wall).
 - 500 body verified: HTTP 500, `x-should-retry: true`,
   `{"type":"error","error":{"type":"api_error","message":"upstream free-tier quota exhausted on
-  every fresh proxy exit for deepseek-v4.1-flash-free; retry shortly"}}`.
+  every available transport for deepseek-v4.1-flash-free; retry shortly"}}`.
 - Oversized: 9MB → local cap 400 `prompt is too long: 2250212 tokens > 1048576 maximum`; 6.2MB
   realistic English → upstream 400 mapped to `prompt is too long: 1551451 tokens > 1048576
   maximum`; 4.5MB → 200 (input 1,000,138) after rotating on a neterr (attempt 1 neterr 32s →

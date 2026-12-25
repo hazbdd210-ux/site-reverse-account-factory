@@ -1,6 +1,6 @@
 {
   "port": 5052,
-  "hostname": "0.0.0.0",
+  "hostname": "127.0.0.1",
   "upstream": "https://opencode.ai/inference/openai/v1",
   "model": "deepseek-v4.1-flash-free",
   "models": [
@@ -21,7 +21,6 @@
   "cwd": "/root",
   "retries": 10,
   "proxy_attempts": 7,
-  "default_cooldown_ms": 900000,
   "attempt_timeout_ms": 8000,
   "network_fail_limit": 3,
   "stream_idle_timeout_ms": 120000,

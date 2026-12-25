@@ -1,10 +1,20 @@
-// Copied from /root/tests/quota_burn.mjs for skill use. Requires /opt/opencode-bridge/config.json.
+// Quota-burn test script (lives in scripts/). Reads $BRIDGE_CONFIG, then ../config.json, then /opt/opencode-bridge/config.json.
 // Throttled quota burn on one fixed sticky sid. Usage:
-// BUN_BE_BUN=1 /root/.opencode/bin/opencode quota_burn.mjs <sid> <maxCount> [gapMs]
+// BUN_BE_BUN=1 /root/.opencode/bin/opencode scripts/opencode_bridge_quota_burn.mjs <sid> <maxCount> [gapMs]
 // Prints one JSON line per request. Stops at first 429. Never prints proxy creds.
-import { readFileSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
 
-const CFG = JSON.parse(readFileSync("/opt/opencode-bridge/config.json", "utf8"));
+const _cfgCandidates = [
+  process.env.BRIDGE_CONFIG,
+  new URL("../config.json", import.meta.url).pathname,
+  "/opt/opencode-bridge/config.json",
+].filter(Boolean);
+const _cfgPath = _cfgCandidates.find((p) => existsSync(p));
+if (!_cfgPath) {
+  console.error("config.json not found. Copy config.example.json to config.json (or set BRIDGE_CONFIG).");
+  process.exit(1);
+}
+const CFG = JSON.parse(readFileSync(_cfgPath, "utf8"));
 const sidPin = process.argv[2];
 const maxCount = parseInt(process.argv[3] || "45", 10);
 const gapMs = parseInt(process.argv[4] || "400", 10);

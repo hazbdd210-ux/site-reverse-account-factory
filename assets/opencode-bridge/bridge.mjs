@@ -4,7 +4,7 @@
 // Drop-in Anthropic endpoint on http://127.0.0.1:5052:
 //   POST /v1/messages, POST /v1/messages/count_tokens, GET /v1/models, GET /health
 //
-// Measured gateway behaviour (opencode.ai free tier, v2.6.6 CLI, see FINDINGS.md):
+// Measured gateway behaviour (opencode.ai free tier, UA 3.0.0 CLI, see FINDINGS.md):
 //   1. Transport: the server fingerprints the TLS/HTTP client; it must be Bun's.
 //      We run on the Bun bundled inside the opencode binary.
 //   2. Session id must look real: "ses_" + 12 hex of ~(Date.now()*4096+seq) + 14 base62.
@@ -16,18 +16,27 @@
 //   5. Anti-Claude-Code filter: 429 when tool schemas look like Claude Code's
 //      (read{file_path}, edit{old_string|new_string}, ReportFindings+ScheduleWakeup,
 //      or the full Claude tool set as-is). We rename tools + those properties.
-//   6. Quota is per model and per exit IP: 40 requests / ~67 min window, measured
-//      on 2026-12-21: requests #1..#40 -> 200, #41 -> 429, even with a fresh
-//      project id per request, so the quota is NOT keyed by project id.
-//      The 429 carries Retry-After in seconds (~3600-4500). A fresh exit IP
-//      (new op.wtf sticky username "-sid-<id>") gets a fresh 40-request bucket.
-//   7. Request body cap: 200_000 bytes (UTF-8 JSON, decompressed) for
-//      deepseek-v4.1-flash-free, big-pickle, hy4-flash-free, mimo-v2.6-flash-free,
-//      muse-ember-1.1-free, nemotron-3.5-super-vl-free. Measured: 190,127 bytes ->
-//      200 OK (38,227 tokens); 210,192 -> 429. flint-v1.1-free has no 200KB cap:
-//      1,301,948 bytes / 260,169 tokens -> 200 OK; 2.6MB reached the real context
-//      check (400 at 520,297 > 262,144). subq-savant-1.4-free: 2,203,376 bytes /
-//      1,100,237 tokens -> 200 OK.
+//   6. Quota is NOT unlimited and is enforced at two levels (measured
+//      2026-12-21..25, see FINDINGS.md and docs/opencode-bridge-full-
+//      investigation-2026-12-22.md):
+//        - per upstream session ID (SID): 10 requests, then #11 returns 429
+//          FreeUsageLimitError regardless of exit IP; timeouts and overload
+//          429s also count.
+//        - per exit IP: 40 requests / ~67 min window shared across free models.
+//      A FreeUsageLimitError 429 locks BOTH the SID and the exit IP (the
+//      Retry-After ~3600-4500s header is advisory, not the true recovery
+//      time). An overload 429 (server_error) does not lock. A fresh sticky
+//      proxy username "-sid-<id>" gives a fresh exit IP.
+//   7. Request body caps depend on the User-Agent version. With the legacy
+//      UA (2.6.6 / "latest" / bare "opencode/cli" / none) the cap is 200,000
+//      bytes (UTF-8 JSON, decompressed) for deepseek-v4.1-flash-free,
+//      big-pickle, hy4-flash-free, mimo-v2.6-flash-free,
+//      muse-ember-1.1-free, nemotron-3.5-super-vl-free. Measured: 190,127
+//      bytes -> 200 OK (38,227 tokens); 210,192 -> 429.
+//      With the production UA 3.0.0 (cl100k-like tokenizer lane) realistic
+//      English reaches the true 1,048,576-token model max (1,000,000-byte
+//      prompt -> 200 OK); flint-v1.1-free caps at 262,144 tokens and
+//      subq-savant-1.4-free was measured at 1,100,237 tokens (200 OK).
 //
 // Design:
 //   * Strict model: the requested model is always routed, never switched. The
@@ -56,7 +65,7 @@ const HERE = dirname(fileURLToPath(import.meta.url));
 const CFG = JSON.parse(readFileSync(join(HERE, "config.json"), "utf8"));
 
 const UPSTREAM = CFG.upstream.replace(/\/+$/, "");
-const MODEL = CFG.model;
+const MODEL = CFG.model || "deepseek-v4.1-flash-free";
 const MODELS = (CFG.models && CFG.models.length ? CFG.models : [MODEL]).filter(Boolean);
 const PORT = Number(CFG.port || 5052);
 const HOST = CFG.hostname || "127.0.0.1";
@@ -271,9 +280,9 @@ const sse = (event, data) => `event: ${event}\ndata: ${JSON.stringify(data)}\n\n
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function safeEqual(a, b) {
-  const x = Buffer.from(String(a ?? ""));
-  const y = Buffer.from(String(b ?? ""));
-  if (x.length !== y.length) return false;
+  // Hash both inputs so the comparison is constant-time even when lengths differ.
+  const x = createHash("sha256").update(String(a ?? "")).digest();
+  const y = createHash("sha256").update(String(b ?? "")).digest();
   try { return timingSafeEqual(x, y); } catch { return false; }
 }
 
@@ -586,8 +595,39 @@ function toOpenAI(body) {
   const { route: model, echo: echoModel } = pickModel(body);
   const out = { model, messages: msgs, stream: true, stream_options: { include_usage: true } };
 
-  const state = buildTools(body.tools || []);
-  if (state.tools.length) out.tools = state.tools;
+  const activeState = buildTools(body.tools || []);
+  if (activeState.tools.length) out.tools = activeState.tools;
+
+  // History may contain tool_calls for tools absent from the current body.tools
+  // (Claude Code sends a subset or drops tools between turns). Give those names
+  // deterministic upstream aliases too, otherwise raw Claude names and
+  // properties like file_path/old_string/new_string leak into upstream messages
+  // and trip the anti-Claude-Code shape gate (429 FreeUsageLimitError, which
+  // locks both the SID and the exit IP).
+  const historyNames = new Set();
+  for (const m of out.messages) {
+    if (m.role === "assistant" && Array.isArray(m.tool_calls)) {
+      for (const tc of m.tool_calls) {
+        const n = tc && tc.function && tc.function.name;
+        if (typeof n === "string" && n) historyNames.add(n);
+      }
+    }
+  }
+  const activeNames = new Set((body.tools || []).map((t) => t && t.name).filter(Boolean));
+  const syntheticNames = new Set();
+  const toolsForState = (body.tools || []).slice();
+  for (const n of historyNames) {
+    if (!activeNames.has(n)) {
+      toolsForState.push({ name: n, input_schema: { type: "object", properties: {} } });
+      syntheticNames.add(n);
+    }
+  }
+  const state = syntheticNames.size ? buildTools(toolsForState) : activeState;
+  for (const n of syntheticNames) {
+    const fwd = new Map(Object.entries(PROP_RENAME));
+    state.fwdProps.set(n, fwd);
+    state.revProps.set(n, new Map([...fwd].map(([orig, up]) => [up, orig])));
+  }
 
   for (const m of out.messages) {
     if (m.role === "assistant" && Array.isArray(m.tool_calls)) {
@@ -718,7 +758,7 @@ async function callUpstream(bodyStr, model, sessionId, sessionKey) {
   const transports = [];
   if (PROXY) {
     for (let i = 0; i < PROXY_ATTEMPTS; i++) transports.push({ kind: "sticky", url: freshStickyProxy() });
-    transports.push({ kind: "rotating", url: PROXY });
+    transports.push({ kind: "rotating", url: freshStickyProxy() });
   }
   transports.push({ kind: "direct", url: null });
 
@@ -740,7 +780,7 @@ async function callUpstream(bodyStr, model, sessionId, sessionKey) {
     if (err) {
       attemptLog(attempts, transports.length, t.kind, 0, attemptMs, timedOut ? "timeout" : "neterr");
       networkFailures++;
-      lastErr = { status: 0, detail: timedOut ? `timeout after ${attemptTimeout}ms` : `${err?.code || err?.name || "Error"}: ${err?.message || err}` };
+      lastErr = { status: 0, detail: timedOut ? `timeout after ${attemptTimeout}ms` : `${err?.code || err?.name || "Error"}: ${err?.message || err}`, attempts };
       if (t.kind === "direct") break;
       // Bail out of the proxy exits after repeated network failures and try direct.
       if (networkFailures >= NETWORK_FAIL_LIMIT && directIdx > i) {
@@ -757,7 +797,15 @@ async function callUpstream(bodyStr, model, sessionId, sessionKey) {
     }
 
     let detail = "";
-    try { detail = await res.text(); } catch {}
+    try {
+      // Bound the error-body read by the same body idle deadline as streaming reads.
+      let bodyTimer;
+      detail = await Promise.race([
+        res.text(),
+        new Promise((_, rej) => { bodyTimer = setTimeout(() => rej(new Error("body idle timeout")), BODY_IDLE_TIMEOUT_MS); }),
+      ]);
+      clearTimeout(bodyTimer);
+    } catch {}
     const codeMatch = /"code"\s*:\s*"([^"]{1,64})"/.exec(detail) || /"type"\s*:\s*"(?!error")([^"]{1,64})"/.exec(detail);
     attemptLog(attempts, transports.length, t.kind, res.status, attemptMs, codeMatch ? codeMatch[1] : "");
     lastErr = { status: res.status, detail: detail.slice(0, 500), attempts };
@@ -771,12 +819,10 @@ async function callUpstream(bodyStr, model, sessionId, sessionKey) {
     }
 
     if (res.status === 429 || (res.status === 403 && /abuse|free tier|FreeTier/i.test(detail))) {
-      // Quota is scoped to the exit IP: rotate to the next fresh sticky IP and
-      // retry the SAME model. Never switch models.
-      // A FreeUsageLimitError 429 also locks the upstream session ID and marks
-      // the per-SID 10-request wall on opencode.ai (see
-      // /tmp/full-investigation.md), so rotate the pinned conversation SID too;
-      // the next attempt gets a fresh SID + fresh sticky exit IP.
+      // A FreeUsageLimitError 429 locks both the upstream SID and the exit IP;
+      // rotate the pinned conversation SID so the next attempt uses a fresh
+      // SID + fresh sticky exit IP (see
+      // docs/opencode-bridge-full-investigation-2026-12-22.md). Never switch models.
       if (res.status === 429 && /FreeUsageLimitError|free usage limit/i.test(detail)) {
         sessionId = rotateSessionFor(sessionKey);
         sidRotateLog(attempts, transports.length, t.kind, sessionId);

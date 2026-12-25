@@ -1,11 +1,21 @@
-// Copied from /root/tests/probe429.mjs for skill use. Requires /opt/opencode-bridge/config.json.
+// Header-dumping 429 probe (lives in scripts/). Reads $BRIDGE_CONFIG, then ../config.json, then /opt/opencode-bridge/config.json.
 // Header-dumping probe for 429 diagnostics. Usage:
-// BUN_BE_BUN=1 /root/.opencode/bin/opencode /root/tests/probe429.mjs <mode> [ua] [model]
+// BUN_BE_BUN=1 /root/.opencode/bin/opencode scripts/opencode_bridge_probe429.mjs <mode> [ua] [model]
 // mode: fresh | direct | rot ; prints status, rate-limit headers and first 400 chars of body.
 // Never prints proxy URL or credentials.
-import { readFileSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
 
-const CFG = JSON.parse(readFileSync("/opt/opencode-bridge/config.json", "utf8"));
+const _cfgCandidates = [
+  process.env.BRIDGE_CONFIG,
+  new URL("../config.json", import.meta.url).pathname,
+  "/opt/opencode-bridge/config.json",
+].filter(Boolean);
+const _cfgPath = _cfgCandidates.find((p) => existsSync(p));
+if (!_cfgPath) {
+  console.error("config.json not found. Copy config.example.json to config.json (or set BRIDGE_CONFIG).");
+  process.exit(1);
+}
+const CFG = JSON.parse(readFileSync(_cfgPath, "utf8"));
 const mode = process.argv[2] || "fresh";
 const ua = process.argv[3] || CFG.user_agent || "opencode/latest/3.0.0/cli";
 const model = process.argv[4] || "deepseek-v4.1-flash-free";

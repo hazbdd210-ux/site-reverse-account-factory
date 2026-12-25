@@ -12,18 +12,22 @@ proxy password; docs/logs/reports must redact the proxy password as
 `op-...REDACTED...` and never print `auth_token`. Proxy URL shape only:
 `http://res-any-sid-<ID>:op-...REDACTED...@proxy.op.wtf:58996`.
 
-Companion files:
-- `assets/opencode-bridge/` — bundled exact copies of `bridge.mjs`, `run.sh`,
-  `config.example.json`, `opencode-bridge.service`, `claude-env.example.sh`,
-  `README.md`, and `FINDINGS.md` (see its `PROVENANCE.md`; no `config.json`)
-- `scripts/opencode_bridge_*.mjs` — quota/429 test scripts
-- `references/opencode-bridge-test-429.md` — full 429/rotation test report
-- `references/opencode-bridge-test-quota.md` — Dec 22 per-IP vs global verdict report (per-IP 40 confirmed; claims "not per session id" superseded)
-- `references/opencode-bridge-full-investigation-2026-12-22.md` — 10-phase empirical investigation: per-SID 10-request #11 wall, IP+SID double lock, recovery lower bound, rate/ASN/SID/model/direct tests, CC behavior
-- `/opt/opencode-bridge/FINDINGS.md` (live copy) — raw measurement log and corrections
-- `/opt/opencode-bridge/README.md` (live copy) — short setup + behavior summary
-- `/tmp/1m-hunt-results.md` — full 1M-token avenue tables (ephemeral)
-- Provider proxy cheat-sheets: `references/proxy-and-bridge.md`
+Companion files (all paths relative to the repository root):
+- `bridge.mjs`, `run.sh`, `config.example.json`, `opencode-bridge.service`,
+  `claude-env.example.sh`, `README.md`, `FINDINGS.md`, `PROVENANCE.md` — the
+  sanitized bundle (no `config.json`)
+- `scripts/opencode_bridge_*.mjs` — quota/429 test scripts (read `$BRIDGE_CONFIG`
+  or `../config.json`)
+- `docs/opencode-bridge-test-429.md` — full 429/rotation test report
+- `docs/opencode-bridge-test-quota.md` — Dec 22 per-IP vs global verdict report (per-IP 40 confirmed; claims "not per session id" superseded)
+- `docs/opencode-bridge-full-investigation-2026-12-22.md` — 10-phase empirical investigation: per-SID 10-request #11 wall, IP+SID double lock, recovery lower bound, rate/ASN/SID/model/direct tests, CC behavior
+- `docs/opencode-bridge-protocol-audit-2026-12-22.md` — protocol audit report
+- `FINDINGS.md` — raw measurement log and corrections
+- `README.md` — short setup + behavior summary
+
+Older notes that cite `/tmp/...` or `/root/tests/...` refer to the original
+investigation host; the matching scripts here are in `scripts/` with the
+`opencode_bridge_` prefix.
 
 ---
 
@@ -33,16 +37,16 @@ Companion files:
 |---|---|
 | Host | `root@ubuntu-32gb-hel1-2` (public IP `46.62.152.43`, Ubuntu 26.04) |
 | Install dir | `/opt/opencode-bridge/` (`/root/opencode-bridge` symlink → same dir) |
-| Entrypoint | `run.sh`: `cd /opt/opencode-bridge && exec env BUN_BE_BUN=1 /root/.opencode/bin/opencode /opt/opencode-bridge/bridge.mjs` |
+| Entrypoint | `run.sh`: resolves its own directory and runs `exec env BUN_BE_BUN=1 ${OPENCODE_BIN:-/root/.opencode/bin/opencode} "$DIR/bridge.mjs"` |
 | Runtime | **Bun bundled inside the opencode binary** (`BUN_BE_BUN=1`). The gateway fingerprints TLS/HTTP; a plain node/curl/Go client must emulate Bun's ClientHello or get rejected. |
 | Listener | `0.0.0.0:5052` (`Bun.serve`, `idleTimeout: 255` s) |
 | Service | systemd `opencode-bridge.service` (enabled, `Restart=always`); `systemctl status|restart opencode-bridge` |
 | Log | `/opt/opencode-bridge/bridge.log` (append-only; no secrets, headers or bodies) |
-| Config | `/opt/opencode-bridge/config.json` (chmod 600, 836 bytes; **never commit/zip/print**) |
+| Config | `/opt/opencode-bridge/config.json` (chmod 600, 861 bytes; **never commit/zip/print**) |
 | Config template | `/opt/opencode-bridge/config.example.json` (placeholders) |
-| Source | `/opt/opencode-bridge/bridge.mjs` (1,287 lines, 52,568 bytes; protocol audit patch 2026-12-22) |
+| Source | `/opt/opencode-bridge/bridge.mjs` (deployed 2026-12-22: 1,287 lines, 52,568 bytes; repo copy has additional 2026-12-25 fixes; audit patch 2026-12-22) |
 | Snapshot | `/opt/opencode-bridge/bridge-files.zip` (~29.5 KB, sanitized, config.json excluded; repackaged 2026-12-22 14:23 UTC from the patched 1,287-line bridge + updated README/FINDINGS/config.example) |
-| Bundled copies | `assets/opencode-bridge/` in this skill holds current sanitized copies of `bridge.mjs`, `run.sh`, `config.example.json`, `opencode-bridge.service`, `claude-env.example.sh`, `README.md`, `FINDINGS.md` (no `config.json`; see its `PROVENANCE.md`) |
+| Bundled copies | This repository root holds current sanitized copies of `bridge.mjs`, `run.sh`, `config.example.json`, `opencode-bridge.service`, `claude-env.example.sh`, `README.md`, `FINDINGS.md` (no `config.json`; see its `PROVENANCE.md`) |
 | Findings | `/opt/opencode-bridge/FINDINGS.md` (21 sections, updated 2026-12-22) |
 | Docs | `/opt/opencode-bridge/README.md` |
 
@@ -120,7 +124,7 @@ header `x-claude-code-session-id`; `metadata.user_id` JSON contains
 | `default_cooldown_ms` | `900000` | **Present but unused** by bridge.mjs (no cooldown logic) |
 | `attempt_timeout_ms` | `8000` | Base header-arrival timeout; scaled by body size |
 | `network_fail_limit` | `3` | After N network failures, skip remaining proxy exits → direct |
-| `stream_idle_timeout_ms` | `120000` (default; add to config.example) | Idle deadline per upstream body read after headers; clamped 1000–600000 |
+| `stream_idle_timeout_ms` | `120000` (default; present in `config.example.json`) | Idle deadline per upstream body read after headers; clamped 1000–600000 |
 | `user_agent` | `opencode/latest/3.0.0/cli` | Upstream `User-Agent`; **gateway lane selector** (critical) |
 
 Models list (order as in config):
@@ -144,18 +148,18 @@ stream_idle_timeout_ms 1000–600000).
 
 ## 4. HTTP API surface
 
-Handled in `Bun.serve.fetch` (`bridge.mjs` 890–1281 in the final 1,287-line bridge).
+Handled in `Bun.serve.fetch` (deployed 1,287-line bridge: lines 898–1289; repo copy: lines 936–1333).
 
 | Route | Auth | Behavior |
 |---|---|---|
-| `GET /health` | **No** (checked before auth) | JSON: `{ok, model, models[], proxy:bool, auth:bool, proxy_attempts, attempt_timeout_ms, stream_idle_timeout_ms, user_agent, retries, network_fail_limit, sessions_cached, byte_caps{}, effective_token_limits{}}`. Still no auth; keep port firewalled when binding 0.0.0.0. |
-| `POST /v1/messages` and `/messages` | Yes | Anthropic Messages API; **non-streaming JSON by default**, SSE only when `stream:true` (`wantStream = body.stream === true`, line 1012). Validates (967–1009): JSON object, non-empty string `model`, non-empty `messages` array of objects with role `user|assistant|system`, optional `tools` array of objects, `system` string/array, boolean `stream` if present, required positive finite `max_tokens` — 400 `invalid_request_error` on failure. |
+| `GET /health` | **No** (checked before auth) | JSON: `{ok, model, models[], proxy:bool, auth:bool, proxy_attempts, attempt_timeout_ms, stream_idle_timeout_ms, user_agent, retries, network_fail_limit, sessions_cached, byte_caps{}, effective_token_limits{}}`. Still no auth; keep the port loopback-only or firewalled when binding 0.0.0.0. |
+| `POST /v1/messages` and `/messages` | Yes | Anthropic Messages API; **non-streaming JSON by default**, SSE only when `stream:true` (`wantStream = body.stream === true`, deployed line 1012 / repo line 1058). Validates (deployed 967–1009 / repo 1013–1055): JSON object, non-empty string `model`, non-empty `messages` array of objects with role `user|assistant|system`, optional `tools` array of objects, `system` string/array, boolean `stream` if present, required positive finite `max_tokens` — 400 `invalid_request_error` on failure. |
 | `POST /v1/messages/count_tokens` and `/messages/count_tokens` | Yes | POST-only (GET falls through 404). Requires non-empty string `model` and non-empty `messages` array (400 otherwise). Valid -> `{input_tokens: max(1, floor(byteLength(JSON.stringify(body)) / 5.3))}`; invalid JSON/non-object -> 400 `invalid_request_error` (calibrated to 3.0.0 cl100k lane; not exact for symbol-dense text) |
 | `GET /v1/models` | Yes | `{object:"list", has_more:false, first_id, last_id, data:[{id, type:"model", display_name, created_at:1767225600, description:"OpenCode free model <id>", object:"model"}]}` (no capability fields) |
 | anything else | Yes (if AUTH) | 404 `not_found_error` "not found" |
 
 Auth check: `x-api-key` or `Authorization: Bearer <token>` compared against
-`auth_token` with constant-time `safeEqual` (273–282); failure → 401
+`auth_token` with constant-time SHA-256 `safeEqual` (repo 282–287; deployed 273–278); failure → 401
 `authentication_error` "bad or missing x-api-key".
 Note `/health` bypasses auth, so keep port 5052 firewalled/local-only.
 
@@ -164,7 +168,7 @@ Error envelope (all bridge-generated errors): Anthropic shape
 
 ---
 
-## 5. Model limits (per-model tables in bridge.mjs 83–133)
+## 5. Model limits (per-model tables in repo bridge.mjs 101–150 / deployed 83–133)
 
 `OUTPUT_CAP` → `max_completion_tokens` clamp; `CONTEXT_LIMIT` → compaction
 ceiling; `BYTE_CAP` → local body-byte gate; `effective_token_limit =
@@ -209,7 +213,7 @@ Oversized rejected requests never reach upstream and **do not burn quota**.
 
 ## 6. Model routing (strict same-model, echo requested)
 
-`pickModel(body)` (277–290): candidates are `requested`,
+`pickModel(body)` (284–297): candidates are `requested`,
 `requested` minus `opencode/` prefix, that with `:`→`-`, last path segment,
 that with `:`→`-`. First candidate present in `MODELS` becomes route; if none
 match, route defaults to `MODEL` (deepseek). The **exact requested string is
@@ -622,7 +626,7 @@ Only `FreeUsageLimitError` signals quota/lock. The bridge maps any upstream 429
 (both kinds) to 500 `api_error` + `x-should-retry: true`.
 
 ### Quota semantics (verified 2026-12-22 by full empirical investigation — see
-`references/opencode-bridge-full-investigation-2026-12-22.md`)
+`docs/opencode-bridge-full-investigation-2026-12-22.md`)
 
 Two **independent** count-based limits plus a lock rule:
 
@@ -784,8 +788,8 @@ direct-exit 429):
   - Rotation cannot bypass the #11 wall because the bridge reuses one upstream
     SID per conversation across all 9 fresh-IP transports and each 429 also
     poisons that exit IP. Full numbers:
-    `references/opencode-bridge-full-investigation-2026-12-22.md`; old report:
-    `references/opencode-bridge-test-429.md`.
+    `docs/opencode-bridge-full-investigation-2026-12-22.md`; old report:
+    `docs/opencode-bridge-test-429.md`.
 
 - **Patched-bridge E2E (2026-12-22, Claude Code 2.1.354 headless, mock
   upstream):**
@@ -811,20 +815,22 @@ direct-exit 429):
 
 ## 15. Testing toolkit & methodology
 
-Scripts live in `/root/tests/` (copies of the core three in this skill's
-`scripts/` as `opencode_bridge_*.mjs`). All read `/opt/opencode-bridge/config.json`
-at runtime and never print the proxy password or auth token.
+The three core scripts live in `scripts/` as `opencode_bridge_*.mjs`. They read
+`$BRIDGE_CONFIG`, then `../config.json`, then `/opt/opencode-bridge/config.json`
+at runtime and never print the proxy password or auth token. (The other helpers
+listed below were used on the original host in `/root/tests/` and are not
+included in this repo.)
 
 | Script | Purpose |
 |---|---|
-| `ip_burn.mjs` | Direct-to-upstream tests with per-request exit IP via `api.ipify.org` through the same sticky sid. Modes: `fixed <proxySid> <maxCount> <gapMs> [model] [stopOn429=1]`, `fresh <maxCount> <gapMs> [model] [extraAfter429=3]`, `poll <proxySid> <intervalMs> <maxPolls> [model]`, `pollfresh <intervalMs> <maxPolls> [model]`, `one <proxySid\|fresh> [model]`. One JSON line per request `{ts,status,ms,model,retry_after,hdr,body(if non-200),prompt_tokens,n,ip,proxySid}`. **Bug/quirk:** in `fresh` mode, `after429` counts 429s, not requests after a 429, so `extraAfter429=3` keeps going to `maxCount` (harmless; gave extra 200 data). |
-| `probe429.mjs` | Header/body dump probe, modes `fresh \| direct \| rot`, optional UA/model args; prints status, rate-limit headers, body ≤400 chars; `PROBE_DEBUG=1` prints body sha + redacted proxy URL + header names. |
-| `quota_burn.mjs` | Single fixed sticky sid burn, stops at first 429, prints JSON per request. |
+| `scripts/opencode_bridge_ip_burn.mjs` | Direct-to-upstream tests with per-request exit IP via `api.ipify.org` through the same sticky sid. Modes: `fixed <proxySid> <maxCount> <gapMs> [model] [stopOn429=1]`, `fresh <maxCount> <gapMs> [model] [extraAfter429=3]`, `poll <proxySid> <intervalMs> <maxPolls> [model]`, `pollfresh <intervalMs> <maxPolls> [model]`, `one <proxySid\|fresh> [model]`. One JSON line per request `{ts,status,ms,model,retry_after,hdr,body(if non-200),prompt_tokens,n,ip,proxySid}`. **Bug/quirk:** in `fresh` mode, `after429` counts 429s, not requests after a 429, so `extraAfter429=3` keeps going to `maxCount` (harmless; gave extra 200 data). |
+| `scripts/opencode_bridge_probe429.mjs` | Header/body dump probe, modes `fresh \| direct \| rot`, optional UA/model args; prints status, rate-limit headers, body ≤400 chars; `PROBE_DEBUG=1` prints body sha + redacted proxy URL + header names. |
+| `scripts/opencode_bridge_quota_burn.mjs` | Single fixed sticky sid burn, stops at first 429, prints JSON per request. |
 | `ip_status.mjs` | Older helper; **uses the stale malformed session-id generator** — do not reuse without fixing. |
 | `bridge_client.py` | Minimal Python client for bridge `/v1/messages`. |
 | `hunt.mjs`, `gen.py`, `gen_english.py`, `run_tests.py`, `make_results.py` | 1M-token lane hunt / prompt generators / result table builders. |
 
-Invocation pattern: `BUN_BE_BUN=1 /root/.opencode/bin/opencode /root/tests/ip_burn.mjs ...`.
+Invocation pattern: `BUN_BE_BUN=1 /root/.opencode/bin/opencode scripts/opencode_bridge_ip_burn.mjs ...`.
 
 Rules learned the hard way:
 - Always use the real CLI session-id format; never a naive random `ses_` id.
@@ -846,22 +852,26 @@ Rules learned the hard way:
   end-to-end (429 wall, all-9 failure, forced 500, oversize, tool E2E).
 
 Raw evidence: `/opt/opencode-bridge/FINDINGS.md`;
-`references/opencode-bridge-test-429.md` (Dec 21 429/rotation report);
-`references/opencode-bridge-test-quota.md` (Dec 22 per-IP vs global report).
+`docs/opencode-bridge-test-429.md` (Dec 21 429/rotation report);
+`docs/opencode-bridge-test-quota.md` (Dec 22 per-IP vs global report).
 `/tmp/1m-hunt-results.md` holds the full 1M avenue tables if still present.
 
 ---
 
 ## 16. Code map (`/opt/opencode-bridge/bridge.mjs`, patched 1,287 lines)
 
-Line ranges as of the 2026-12-22 protocol patch (`bridge.mjs` in
-`assets/opencode-bridge/`, exact copy of live after swap; `PROVENANCE.md`
-records sha256/line count).
+Line ranges as of the 2026-12-22 protocol patch baseline (1,287 lines). The
+standalone repo copy (`bridge.mjs` at the repo root) adds 8 lines: +1 in config
+(`MODEL` default), +1 in `callUpstream` network-error `lastErr`, +6 for the
+bounded error-body read — so anchors after ~line 717 are shifted by +8.
+
+Number ranges below refer to the baseline; `PROVENANCE.md` records the baseline
+sha256/line count.
 
 | Lines | Section |
 |---|---|
 | 1–52 | Header comment (design notes; quota comments are historical/stale — §13 has the verified per-SID-10 + per-IP-40 semantics) |
-| 54–140 | Config load (`cfgInt` clamp 79–86, `STREAM_IDLE_TIMEOUT_MS` 88, log chmod 89), constants, `OUTPUT_CAP`/`CONTEXT_LIMIT`/`BYTE_CAP`, `outputCapFor`, `byteCapFor`, `contextLimitFor`, `effectiveTokenLimit` |
+| 54–140 | Config load (`cfgInt` clamp 79–86, `BODY_IDLE_TIMEOUT_MS` 88, log chmod 89), constants, `OUTPUT_CAP`/`CONTEXT_LIMIT`/`BYTE_CAP`, `outputCapFor`, `byteCapFor`, `contextLimitFor`, `effectiveTokenLimit` |
 | 142–185 | `B62`, `sessionID()` (exact CLI algorithm), `base62`, `freshStickyProxy()` |
 | 187–245 | `SESSION_KEEP`/`sessions`, `fnv1a`, `conversationKey`, `sessionFor`, `rotateSessionFor` (256-entry session cache) |
 | 248–307 | `attemptLog`, `sidRotateLog`, `log`, `sse`, `sleep`, `safeEqual` (constant-time auth), `pickModel`, `textOfContent` |
@@ -920,6 +930,57 @@ Known quirks / non-features:
 
 ---
 
+## 16b. 2026-12-25 live verification, hardening and deployment
+
+Context: after the 2026-12-22 protocol audit, the standalone repo
+`hazbdd210-ux/opencode-bridge` (private) was updated and deployed to the VPS
+(`commit e268728`, 8 files), and the skill's bundled copies were synced to
+match. All facts below are live-verified on `deepseek-v4.1-flash-free`.
+
+**Verdict: works, but NOT unlimited.** Live smoke tests all returned HTTP 200:
+`PONG` (small), `BIG_OK` (~1 MB prompt, 95.02 s), `HUGE_OK` (1,000,000-byte
+prompt on the 3.0.0 cl100k-like UA lane), `STREAM_OK` (SSE), `tool_use`
+(`get_weather({"city":"Riyadh"})`, `max_tokens=256` — with 128 reasoning
+consumed the budget and returned `stop_reason=max_tokens`), `GET /health`,
+`GET /v1/models`, `POST /v1/messages/count_tokens`. Auth failure returns 401
+and invalid bodies return 400. Limits remain 10 requests/SID + 40
+requests/IP/~67 min, with a `FreeUsageLimitError` 429 locking both SID and IP.
+
+**Dead residential proxy (major operational finding).** The configured
+`proxy.op.wtf:58996` is dead from the VPS: 3 consecutive `sticky` attempts
+time out at ~10 s each, then the `rotating` transport also fails, before
+`kind=direct` succeeds — ~32 s minimum latency per call. All traffic funnels
+through the single VPS IP `46.62.152.43` (`direct opencode.ai` responds in
+~0.4 s), so IP rotation is currently ineffective; a working residential proxy
+is required to rotate exit IPs. Do not burn a SID/IP to test quota again.
+
+**2026-12-25 hardening fixes (in the repo and skill bundle, deployed `bridge.mjs`
+sha256 `c74964e6c39397e25e5330bab9a4d87e95ff5e647d8c0bfd53353099e98f4e0`):**
+- `toOpenAI`: rename tool names and `PROP_RENAME` properties in **history**
+  `assistant.tool_calls` even when the tool is absent from the current
+  `body.tools`; synthetic empty schemas + forward/reverse property maps are
+  built for those omitted tools. Prevents raw Claude names (`GetWeather`,
+  `file_path`, `old_string`, `new_string`) leaking into upstream messages and
+  tripping the anti-Claude-Code shape gate (429 `FreeUsageLimitError`, which
+  locks SID + IP). Unit-tested `GetWeather -> t_47657457656174686572`.
+- Transport chain: `rotating` entry uses `freshStickyProxy()` instead of the
+  raw `PROXY` URL, so it never reuses a `-sid-` value already tried.
+- `safeEqual`: hash both inputs with SHA-256 before `timingSafeEqual`, making
+  the auth comparison constant-time even when lengths differ.
+- Bounded error-body read: `res.text()` in `callUpstream` races against
+  `BODY_IDLE_TIMEOUT_MS` so a stalled error response cannot hang forever.
+- `attempts` included on network-error `lastErr`; `MODEL` defaults to
+  `deepseek-v4.1-flash-free`; stale header/docs/config defaults corrected;
+  `config.json` chmod 600.
+
+**Topology note:** Caddy terminates TLS for
+`46-62-152-43.sslip.io` and reverse-proxies to `127.0.0.1:5052` with
+`flush_interval -1` / `encode zstd gzip` (log `/var/log/caddy/bridge.log`),
+while the live bridge still binds `0.0.0.0:5052` and `GET /health` is
+unauthenticated. The template `config.example.json` binds `127.0.0.1`; if
+changing the live bind to loopback, keep Caddy's proxy target reachable and
+check whether any client relies on direct `:5052` access.
+
 ## 17. History / corrections (important when reading older notes)
 
 - **2026-12-20:** bridge built; Bun transport + session id + env block +
@@ -942,7 +1003,7 @@ Known quirks / non-features:
   3602–4494 s, no global/daily cap (160 fresh-IP deepseek requests, 0 quota
   429); Dec 21 wall was then classified as transient service-wide (that
   classification is superseded below). Two 429 bodies distinguished (quota vs
-  overload). Full report `references/opencode-bridge-test-quota.md`.
+  overload). Full report `docs/opencode-bridge-test-quota.md`.
 - **2026-12-22 07:32–~10:25 UTC full investigation (supersedes "not per
   session id" and recovery assumptions):** controlled replicates prove the
   #11 wall is an upstream **per-session-ID quota of 10 upstream requests**;
@@ -955,7 +1016,7 @@ Known quirks / non-features:
   11×500/99 upstream 429s/exit 1. **Fixed later that day:** `rotateSessionFor`
   rotates the cached SID on matching 429 + next fresh sticky IP (see §13 and
   §16); verified 20/20 client 200s and CC E2E exit 0. Report
-  `references/opencode-bridge-full-investigation-2026-12-22.md`.
+  `docs/opencode-bridge-full-investigation-2026-12-22.md`.
 
 ---
 
@@ -984,6 +1045,6 @@ Before using / changing the bridge:
    Logs show whether the 429 was quota or overload; overload is transient and
    does not rotate the SID.
 5. Keep a copy of anything discovered in
-   `references/lessons-from-projects.md` and update this manual. The 2026-12-22
+   the parent skill's `references/lessons-from-projects.md` and update this manual. The 2026-12-22
    protocol audit lives in
-   `references/opencode-bridge-protocol-audit-2026-12-22.md`.
+   `docs/opencode-bridge-protocol-audit-2026-12-22.md`.

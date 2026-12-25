@@ -1,15 +1,25 @@
-// Copied from /root/tests/ip_burn.mjs for skill use. Requires /opt/opencode-bridge/config.json.
+// IP-logged quota test script (lives in scripts/). Reads $BRIDGE_CONFIG, then ../config.json, then /opt/opencode-bridge/config.json.
 // IP-logged direct-to-upstream quota tests. Never prints proxy URL or credentials.
-// Usage (run with: BUN_BE_BUN=1 /root/.opencode/bin/opencode /root/tests/ip_burn.mjs ...):
+// Usage (run with: BUN_BE_BUN=1 /root/.opencode/bin/opencode scripts/opencode_bridge_ip_burn.mjs ...):
 //   fixed <proxySid> <maxCount> <gapMs> [model] [stopOn429=1]
 //   fresh <maxCount> <gapMs> [model] [extraAfter429=3]
 //   poll <proxySid> <intervalMs> <maxPolls> [model]
 //   pollfresh <intervalMs> <maxPolls> [model]
 //   one <proxySid|fresh> [model]
 // Prints one JSON line per request. Exit IP is resolved via api.ipify.org through the same proxy sid.
-import { readFileSync } from "node:fs";
+import { readFileSync, existsSync } from "node:fs";
 
-const CFG = JSON.parse(readFileSync("/opt/opencode-bridge/config.json", "utf8"));
+const _cfgCandidates = [
+  process.env.BRIDGE_CONFIG,
+  new URL("../config.json", import.meta.url).pathname,
+  "/opt/opencode-bridge/config.json",
+].filter(Boolean);
+const _cfgPath = _cfgCandidates.find((p) => existsSync(p));
+if (!_cfgPath) {
+  console.error("config.json not found. Copy config.example.json to config.json (or set BRIDGE_CONFIG).");
+  process.exit(1);
+}
+const CFG = JSON.parse(readFileSync(_cfgPath, "utf8"));
 const UA = process.env.TEST_UA || CFG.user_agent || "opencode/latest/3.0.0/cli";
 const mode = process.argv[2] || "fixed";
 const crypto = globalThis.crypto;
