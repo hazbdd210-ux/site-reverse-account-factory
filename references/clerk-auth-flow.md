@@ -94,7 +94,10 @@ POST sign_ins {identifier, password}
   subject for the target (shared temp inboxes receive unrelated codes; see
   `references/lessons-from-projects.md` protoface OTP race).
 - `prepare_second_factor` is best-effort: on failure the script logs a warning and still
-  raises `NeedCode`. If no mail arrives, capture the real prepare call from network.
+  raises `NeedCode`. It is called **before** the interactive prompt, so even a non-interactive
+  login attempt can send an OTP email before aborting — only call it when you can poll the inbox
+  (automated factories should poll first / gate the prepare call). If no mail arrives, capture
+  the real prepare call from network.
 - `attempt_first_factor` is only posted when the server asks for it; the initial
   `POST sign_ins` already carries the password.
 
@@ -160,7 +163,12 @@ Signed-out `GET /v1/client?_clerk_js_version=5.0.0` keys **[LIVE]**: `captcha_by
   httponly/samesite/priority/partitioned`). Import still requires `__session` to be useful.
   **Netscape gotcha [CODE]:** the script stores column 0 verbatim as the cookie domain;
   browser-exported `#HttpOnly_<domain>` lines keep that prefix, so host matching fails and
-  the cookie is never sent. Strip `#HttpOnly_` before storing.
+  the cookie is never sent. Strip `#HttpOnly_` before storing. **Import bug [CODE]:**
+  `cmd_login --cookie` mutates `get_session()` (the active account's jar), then
+  `_commit_account` may unlink that old jar when the new email slug differs — the previous
+  account's session is deleted and its cookies merged into the new account. Always import
+  into a fresh temporary jar and commit atomically, preserving `httpOnly`/path/expiry and
+  filtering to target domains.
 - **Validity check**: jar has `__session`, then `GET /v1/client` non-empty and
   `last_active_session_id`/`first_session_id` set or a `sessions[]` entry with
   `status=="active"`. **Validity ≠ credits**: credits are separate (textarea disabled check in

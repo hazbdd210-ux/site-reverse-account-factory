@@ -848,3 +848,14 @@ never with a real primary account.
   `executable_path` or symlink; Kasada/headless anti-bot automation may violate site ToS.
 - OTP requires an interactive TTY; `_account_valid()` doesn't check credits; cookie jars store
   session tokens plaintext on disk (0600).
+- Security/correctness notes from the static audit (2026-12-25): `TCHAT_SITE_URL` is unvalidated
+  and the Playwright route is host-agnostic → a hostile/mistyped base can receive the Kasada
+  `x-is-human` token and run arbitrary page JS; `_cookie_dicts` forces `httpOnly: False` when
+  injecting the jar (exposes `__session` JWT to page JS); `cmd_login --cookie` mutates the active
+  account's jar and `_commit_account` can unlink it when switching accounts; Netscape imports
+  keep the `#HttpOnly_` prefix in the domain (cookie never matches); `_click_option` can accept a
+  prefix match before scrolling to an exact model; non-interactive login sends an OTP email
+  before aborting; search/source text is printed raw (strip ANSI/OSC control sequences);
+  stored slugs are used unvalidated in paths/`rmtree`; `--password-env` accepts any env variable.
+  No exfiltration/backdoor found: only Together/Clerk/Vercel hosts (plus normal page third-party
+  scripts such as `_ga`, `__cf_bm`, `_cfuvid`).
