@@ -55,12 +55,12 @@ split. Field lengths may vary; treat everything except `2` and decimal rounds as
 
 ## 3. Current protocol (v2, 2026-12-25)
 
-1. **[live]** Request hits the edge → 403/429 + challenge headers. The token belongs to this challenge;
+1. **[live]** Request hits the edge → challenge headers (429 observed live; 403 also possible) + token. The token belongs to this challenge;
    reuse it only immediately and only on this host.
 2. **[live]** Browser loads obfuscated `challenge.v2.min.js` (48,097 B; `application/javascript`,
    `cache-control: private, no-store, max-age=0`) and `challenge.v2.wasm` (504,346 B;
    `application/wasm`, same no-store caching).
-3. **[live]** Loader starts a worker (`onmessage({data:{port}})`), enters via `wo({token, version:'2'})`,
+3. **[code]** Loader starts a worker (`onmessage({data:{port}})`), enters via `wo({token, version:'2'})`,
    and instantiates the WASM. It is Go (`gojs`, `wasi_snapshot_preview1`; package
    `github.com/vercel/proxy/services/https-terminator/requestchallenge/v2/solver`; exported `Solve` /
    `main.solveResponse`).

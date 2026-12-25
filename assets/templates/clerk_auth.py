@@ -319,10 +319,10 @@ class ClerkSession:
                 self.log(f"warning: {path} failed ({exc})")
         if not self.cookie("__session", self.app_origin):
             self._mint_session_cookie(session_id)
-        reached = self.handshake()
-        if not reached:
+        ok = self.handshake()
+        if not ok:
             raise ClerkError("handshake did not complete; session cookies may be incomplete")
-        return {"session_id": session_id, "handshake": reached}
+        return {"session_id": session_id, "handshake": ok}
 
     def _mint_session_cookie(self, session_id: str):
         try:

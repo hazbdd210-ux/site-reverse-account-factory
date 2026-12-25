@@ -115,7 +115,9 @@ POST sign_ins {identifier, password}
 4. `GET .../v1/client/handshake?redirect_url=...&__clerk_api_version=2025-11-10&suffixed_cookies=false`;
    follow redirects (≤5); save when a 2xx is reached.
 5. `handshake()` returns `True` iff a response was reached **and** (`__session` exists or
-   `__client_uat` is not `None`/`"0"`/`0`).
+   `__client_uat` is not `None`/`"0"`/`0`). In `ClerkSession.activate()` a `False` handshake is
+   treated as an error (redirect chain did not complete or cookies are still partial), whereas a
+   standalone `handshake()` on a signed-out client returning `False` is expected.
 
 **Why `__client_uat` matters:** it is Clerk's client updated-at epoch; `0` = signed out. The
 frontend/middleware uses it to decide whether to render signed-in UI. A `__session` without a
