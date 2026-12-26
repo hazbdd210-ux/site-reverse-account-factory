@@ -70,11 +70,26 @@ curl -s http://127.0.0.1:5052/health
 
 ## 2. Claude Code setup
 
-Use env vars; **do not overwrite `/root/.claude/settings.json`** (it points at
-another provider). For isolated tests use `CLAUDE_CONFIG_DIR=/tmp/<dir>` with a
-mode-600 `settings.json` (it contains the auth token — never `cat` it).
-`/tmp/ccbridge/settings.json` points at port 5099 (stale — do not use);
-`/tmp/cc429/settings.json` points at 5052 and holds the auth token.
+**Current state (2026-12-26):** the normal Claude Code profile
+(`/root/.claude/settings.json`, mode 600) points at the bridge: its `env` block
+carries `ANTHROPIC_BASE_URL=http://127.0.0.1:5052`, the bridge token in
+`ANTHROPIC_AUTH_TOKEN` + `ANTHROPIC_API_KEY`, `ANTHROPIC_MODEL` /
+`ANTHROPIC_SMALL_FAST_MODEL` / `ANTHROPIC_DEFAULT_{HAIKU,SONNET,OPUS}_MODEL` =
+`deepseek-v4.1-flash-free`, the context/output vars below, and top-level
+`model` is `deepseek-v4.1-flash-free`. All other settings (plugins, skills,
+`modelPicker`, `modelOverrides`, marketplaces) were left verbatim. Backup of the
+pre-bridge file: `/root/.claude/settings.json.bak-20261226-1115`. The old
+`/usr/local/bin/claude-oc` wrapper and `/root/.claude-oc` were deleted — the
+user wants plain `claude` (normal profile) on the bridge.
+
+**Precedence gotcha:** `/root/.claude/settings.json` `env` overrides process
+environment variables. With settings.json pointing at another provider, simply
+exporting the vars below did nothing (requests silently went to the other
+provider). Either edit settings.json (current setup) or use
+`CLAUDE_CONFIG_DIR=/tmp/<dir>` with a mode-600 `settings.json` for isolated
+tests (it holds the auth token — never `cat` it). `--permission-mode
+bypassPermissions` is rejected as root ("cannot be used with root/sudo
+privileges").
 
 ```sh
 export ANTHROPIC_BASE_URL=http://127.0.0.1:5052
@@ -127,8 +142,14 @@ header `x-claude-code-session-id`; `metadata.user_id` JSON contains
 | `project_id` | `<opencode-project-id>` (40-hex, install-specific) | Sent as `x-opencode-project`; not a credential, keep your own value private |
 | `cwd` | `/root` | Working directory in the `<env>` system block |
 | `retries` | `10` | `MAX_ATTEMPTS` cap (transports usually 9, so 9) |
-| `proxy_attempts` | `7` | Number of fresh sticky transports before rotating + direct |
-| `default_cooldown_ms` | `900000` | **Present but unused** by bridge.mjs (no cooldown logic) |
+| `proxy_attempts` | `7` | Number of fresh sticky transports (legacy chain) |
+| `proxy_file` | *(unset → `proxies.txt` next to bridge.mjs)* | Static proxy pool file, `host:port:user:pass` per line; see §9b |
+| `pool_attempts` | *(unset → 7)* | Pool proxies tried per request before the legacy chain |
+| `default_cooldown_ms` | `900000` | Pool cooldown base (15 min); quota 429s use `max(this, Retry-After)` |
+| `max_cooldown_ms` | *(unset → 7200000)* | Cap on any pool cooldown (2 h) |
+| `pool_net_fail_limit` | *(unset → 2)* | Consecutive network failures before a pool proxy is cooled |
+| `pool_net_fail_cooldown_ms` | *(unset → 300000)* | Cooldown for network-failed pool proxies (5 min) |
+| `sid_limit` | *(unset → 10)* | Proactive SID rotation threshold (see §9b) |
 | `attempt_timeout_ms` | `8000` | Base header-arrival timeout; scaled by body size |
 | `network_fail_limit` | `3` | After N network failures, skip remaining proxy exits → direct |
 | `stream_idle_timeout_ms` | `120000` (default; present in `config.example.json`) | Idle deadline per upstream body read after headers; clamped 1000–600000 |
@@ -159,7 +180,7 @@ Handled in `Bun.serve.fetch` (deployed 1,287-line bridge: lines 898–1289; repo
 
 | Route | Auth | Behavior |
 |---|---|---|
-| `GET /health` | **No** (checked before auth) | JSON: `{ok, model, models[], proxy:bool, auth:bool, proxy_attempts, attempt_timeout_ms, stream_idle_timeout_ms, user_agent, retries, network_fail_limit, sessions_cached, byte_caps{}, effective_token_limits{}}`. Still no auth; keep the port loopback-only or firewalled when binding 0.0.0.0. |
+| `GET /health` | **No** (checked before auth) | JSON: `{ok, model, models[], proxy:bool, auth:bool, proxy_attempts, proxy_pool{file,loaded,available,cooling,attempts_per_request,cooldown_ms,max_cooldown_ms,net_fail_limit,net_cooldown_ms}, sid_limit, attempt_timeout_ms, stream_idle_timeout_ms, user_agent, retries, network_fail_limit, sessions_cached, byte_caps{}, effective_token_limits{}}` (no proxy credentials). Still no auth; keep the port loopback-only or firewalled when binding 0.0.0.0. |
 | `POST /v1/messages` and `/messages` | Yes | Anthropic Messages API; **non-streaming JSON by default**, SSE only when `stream:true` (`wantStream = body.stream === true`, deployed line 1012 / repo line 1058). Validates (deployed 967–1009 / repo 1013–1055): JSON object, non-empty string `model`, non-empty `messages` array of objects with role `user|assistant|system`, optional `tools` array of objects, `system` string/array, boolean `stream` if present, required positive finite `max_tokens` — 400 `invalid_request_error` on failure. |
 | `POST /v1/messages/count_tokens` and `/messages/count_tokens` | Yes | POST-only (GET falls through 404). Requires non-empty string `model` and non-empty `messages` array (400 otherwise). Valid -> `{input_tokens: max(1, floor(byteLength(JSON.stringify(body)) / 5.3))}`; invalid JSON/non-object -> 400 `invalid_request_error` (calibrated to 3.0.0 cl100k lane; not exact for symbol-dense text) |
 | `GET /v1/models` | Yes | `{object:"list", has_more:false, first_id, last_id, data:[{id, type:"model", display_name, created_at:1767225600, description:"OpenCode free model <id>", object:"model"}]}` (no capability fields) |
