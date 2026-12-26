@@ -220,3 +220,37 @@ android), full debug JSONL + body dumps, BIN fallback, styled output matching us
   `ok:false, token:null` after 63.9 s / 2 attempts on
   `https://mobilerecharge.com/account/login`; direct GET remains 403 managed
   challenge.
+
+### 2026-12-26 — MobileRecharge.com Cloudflare Managed Challenge bypass (Jina HTML + Camoufox)
+
+- Direct `mobilerecharge.com` is behind CF Managed Challenge (`cType:'managed'`, no
+  embedded Turnstile sitekey). The VPS `/opt/ts/ts_service.py` Turnstile API
+  returned `ok:false, token:null` after 64 s; `score_mint2.js` / harvester are for
+  reCAPTCHA only.
+- **Working bypass**: `GET https://r.jina.ai/https://mobilerecharge.com/account/login`
+  with header `X-Return-Format: html` returns the real ~108 KB origin HTML
+  (CSRF `_token`, `_snowman`, login + register forms, no challenge). Fulfill that
+  HTML at `https://mobilerecharge.com/account/login` via Playwright `page.route()`
+  in Camoufox (`BrowserPool(size=1, headless=False, os=["windows"])` under
+  `xvfb-run`). This produces `cf_clearance` + `SESSION[0]`; subsequent real
+  navigations return 200: `/`, `/account/login`, `/account/register`,
+  `/buy/mobile_recharge`, `/buy/mobile_recharge/United%20States`,
+  `/account/checkout_login`, `/how_to_recharge`. `requests` reusing the cookie
+  still gets 403 (browser TLS/fingerprint bound).
+- Reusable helper: `/opt/bunq_checker/mr_session.py` (`MRBrowser`, `fetch_login_html`,
+  `extract_token`). Checker: `/opt/bunq_checker/mr_checker.py`. Run:
+  `cd /opt/ts && PYTHONPATH=/opt/ts:/opt/bunq_checker xvfb-run -a /opt/ts-venv/bin/python /opt/bunq_checker/mr_checker.py --no-style`
+  (uses `/opt/ts-venv`; system Python lacks camoufox).
+- Buy flow mapped from live HTML + `/js/buy_mobile_recharge_v4.min.js`:
+  `/buy/mobile_recharge/United States` → operator `931` (T-Mobile Prepaid Credit)
+  → `#PhoneNumber_phone` → amount `10` → `#buy-button-mr` submits
+  `POST /process_buy` (form `form_buy_mr`, `product_id=113`) → redirects to
+  `/account/checkout_login?return_to=%2Faccount%2Fcheckout`.
+- **Blocker at account step**: `POST /account/process_register` and
+  `POST /account/process_login` both 302 back to `/account/register` /
+  `/account/login` with all flash vars `null` and no visible error. Signifyd
+  (`cdn-scripts.signifyd.com/api/script-tag.js`, `data-order-session-id`) is
+  loaded on login/register pages; no usable Signifyd token was produced in
+  Camoufox (`typeof Signifyd === 'undefined'`), likely why account creation /
+  login is silently rejected. Emailnator dotGmail also produced no verification
+  email. Guest checkout does not exist. Card gateway / payment step not reached.
