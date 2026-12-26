@@ -334,6 +334,7 @@ defaults `accounts/` and `outputs/` next to itself.
 - Read `references/tokenharbor-account-factory.md` for Token Harbor (tokenharbor.ai): Next.js App Router server-action signup (React `encodeReply` multipart / Camoufox), free-model consent, email verify, `thk_live_` API keys, free-tier/network eligibility.
 - Read `references/vidlark-account-factory.md` for Vidlark (vidlark.ai): better-auth email+password + Turnstile human-check cookie, dotGmail requirement, 103 credits (100 signup gift + 3 check-in), image generation on gift credits, plan-gated video models, CLI motion mode.
 - Read `references/veo3-account-factory.md` for Veo3AI (veo3ai.io): signup + verify link (works direct), Auth.js session via `callback/email`, 0 credits on signup, `/api/video-generation/submit|status` + model ids + captchaToken rule.
+- Read `references/noel-unlock-v18-v19.md` for the NOEL/نويل game-mod Lua menu unlock (V18/V19 `rolxir.lua` bytecode, XOR string key, proto 2129 success-path patch).
 - Read `references/cloudflare-pages-functions-port.md` for porting a Python creator/client to Cloudflare Pages Functions + deploying from Termux.
 - Read `references/lessons-from-projects.md` for pitfalls already solved on real sites.
 - Copy patterns from `assets/templates/` when generating new files: `turnstile_service.py` = ready FastAPI remote Turnstile service; `vercel_clearance.py` = live-tested browser `_vcrcs` clearance helper; `clerk_auth.py` = Clerk sign-in/OTP/handshake client; `sse_fetch_hook.js` = live-tested SSE fetch hook.
