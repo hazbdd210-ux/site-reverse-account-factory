@@ -461,6 +461,11 @@ function safeEqual(a, b) {
 // "opencode/deepseek-v4.1-flash-free" route to the same upstream model.
 function pickModel(body) {
   const requested = String(body.model || MODEL).trim();
+  // Claude Code 2.1.358 warns on unrecognized free-model IDs; for known Claude
+  // IDs that are not in MODELS, route to the configured bridge model but echo a
+  // recognized claude-haiku-5-5 name so the client treats it as a normal model.
+  const echo = (requested.startsWith("claude-") && !MODELS.includes(requested))
+    ? "claude-haiku-5-5" : requested;
   const candidates = [
     requested,
     requested.replace(/^opencode\//, ""),
@@ -469,9 +474,9 @@ function pickModel(body) {
     requested.split("/").pop().replace(/:/g, "-"),
   ];
   for (const c of candidates) {
-    if (MODELS.includes(c)) return { route: c, echo: requested };
+    if (MODELS.includes(c)) return { route: c, echo };
   }
-  return { route: MODEL, echo: requested };
+  return { route: MODEL, echo };
 }
 
 function textOfContent(content) {
@@ -1556,5 +1561,5 @@ console.log(
   `opencode-bridge listening on http://${HOST}:${PORT} model=${MODEL} ` +
   `chain=${MODELS.join(",")} proxy=${PROXY ? "on" : "off"} auth=${AUTH ? "on" : "off"} ` +
   `proxy_attempts=${PROXY_ATTEMPTS} proxy_pool=${POOL.length} pool_attempts=${POOL_ATTEMPTS} ` +
-  `sid_limit=${SID_LIMIT} timeout_ms=${ATTEMPT_TIMEOUT_MS}`
+  `sid_limit=${SID_LIMIT} timeout_ms=${ATTEMPT_TIMEOUT_MS} cc_compat=2.1.358`
 );
