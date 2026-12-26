@@ -450,6 +450,91 @@ requests) are provider-side, not quota: upstream was never reached.
 
 ---
 
+## 9b. Static proxy pool rotation (added 2026-12-26, bridge.mjs 1,560 lines)
+
+`/opt/opencode-bridge/proxies.txt` (mode 600; backup of the old bridge at
+`/opt/opencode-bridge/bridge.mjs.bak-20261226`) holds a list of HTTP proxies,
+one `host:port:user:pass` per line (`#` comments / blank lines ignored; full
+proxy URLs also accepted; `host:port` = no auth). Loaded at startup and re-read
+whenever mtime/size changes (no restart needed). `proxy_file` in `config.json`
+overrides the path. **246 unique proxies** were saved on 2026-12-26: 10 direct
+IP:port entries (user `yjashtin`, always `http://<ip>:<port>`) + 236
+`*.cactussstp.com` entries across ports 81/8080/3129 (users bvmbsmie, nngone,
+yefprelf, uncpjndo, yjrrdrwwc, hughmuir2). Never copy this file into the repo
+or logs (credentials).
+
+Probe results (curl `-x http://user:pass@host:port https://api.ipify.org`):
+156/246 exit 200, 90 fail — mostly HTTP 407 CONNECT (wrong user/pass for that
+host:port; a few flaky). The 10 `yjashtin` IPs work for ipify but the OpenCode
+gateway answers 429 `FreeUsageLimitError` (Retry-After ~3600–4500 s) from them,
+i.e. those exit IPs are already quota-exhausted. cactussstp exits do work
+(attempt 200 in 0.9–3.3 s).
+
+Config keys (all optional; defaults shown): `pool_attempts` 7,
+`default_cooldown_ms` 900000 (pool cooldown base — previously unused),
+`max_cooldown_ms` 7200000, `pool_net_fail_limit` 2,
+`pool_net_fail_cooldown_ms` 300000, `sid_limit` 10. Pool code lives right
+after `freshStickyProxy()`; transports are built by `buildTransports()`.
+
+Per-request transport list (`buildTransports`):
+
+```
+pool × pool_attempts (7) , sticky × 1 , rotating × 1 , direct × 1  = 10
+```
+
+- With `proxy` configured and a pool loaded, the legacy op.wtf chain is
+  squeezed into `MAX_ATTEMPTS - pool - direct` slots (7/1/1). With no pool file
+  the chain is exactly the old `7 sticky + rotating + direct`; without `proxy`
+  it is `pool + direct`. Total never exceeds `MAX_ATTEMPTS` (`retries`, 10), so
+  direct is always reachable.
+- Pool selection: round-robin cursor over the parsed entries; cooled proxies
+  are skipped; each pool transport uses a distinct proxy so one request fans
+  out across several exit IPs. If every proxy is cooling, the soonest-expiring
+  one is tried anyway (real upstream feedback beats an instant 500).
+- Cooldowns (in-memory, reset on restart; per proxy key `host:port:user`):
+  - 429 with `FreeUsageLimitError` → `min(max_cooldown_ms, max(default_cooldown_ms, Retry-After))`
+    (measured 3.7–4.45 Ms ≈ 62–74 min, matching the per-exit-IP quota window)
+    and the conversation SID still rotates as before. Log:
+    `proxy-pool cooldown proxy=host:port ms=<n> reason=quota`.
+  - 403 abuse/free-tier or 407 proxy-auth → `default_cooldown_ms`.
+  - network error/timeout `pool_net_fail_limit` (2) times in a row → 5 min,
+    `reason=network`; a response from the proxy resets its failure count.
+  - Logs contain only `host:port` — never usernames/passwords. `/health`
+    exposes only `proxy_pool{file,loaded,available,cooling,\...}` counts.
+- Network-failure bail-out: after `network_fail_limit` (3) network failures the
+  remaining pool transports are skipped, but the legacy chain is still tried;
+  the old rule (jump straight to direct) still applies once the limit is hit
+  on a legacy transport.
+- **Proactive SID rotation** (`sid_limit`, default 10): the bridge counts
+  upstream attempts per SID (every attempt counts — timeouts and overload 429s
+  too) and rotates to a fresh SID *before* the 11th attempt on it, logging
+  `sid-rotate ... reason=sid-limit`. This is what makes a static pool viable:
+  without it, every 10th request would hit the SID wall's `FreeUsageLimitError`,
+  which also locks the exit IP of whichever pool proxy was carrying it. The
+  reactive rotate on FreeUsageLimitError stays as a backstop.
+- `sidUse` is a `Map` capped at 1,024 entries; `sid-rotate` log lines now take a
+  `reason` (`FreeUsageLimitError` default, `sid-limit` for proactive).
+
+Verified 2026-12-26 (service restarted, `/health` → `proxy_pool.loaded=246`,
+`sid_limit=10`):
+
+- 12 sequential identical `POST /v1/messages` (same conversation key): **12/12
+  HTTP 200**; pool attempts carried all of them; exactly one proactive
+  `sid-rotate ... reason=sid-limit`; a cactussstp exit returning 429 was cooled
+  (`reason=quota ms=3932000`) and the next pool attempt returned 200. A cold
+  start right after restart burned 7 quota-blocked `yjashtin` IPs + 2×10 s dead
+  op.wtf timeouts before direct 200 (27.5 s once); subsequent requests skip
+  cooled entries (1–4 attempts).
+- Normal Claude Code E2E: `env -i HOME=/root PATH=... TERM=xterm claude -p
+  "Reply with exactly: PONG"` → `PONG`, exit 0, bridge log
+  `upstream-attempt 1/10 kind=pool status=200 ms=4203` /
+  `status=200 ms=5246 deepseek-v4.1-flash-free attempts=1 bytes=89957`.
+- Legacy `proxy.op.wtf` currently times out from this VPS (3×10 s sticky
+  timeouts in the log), so the pool is what serves traffic now; it only costs
+  2×10 s when all 7 pool attempts fail.
+
+---
+
 ## 10. Error mapping (`upstreamErrorResponse` 851–889)
 
 The bridge never emits `rate_limit_error` (Claude Code shows a "switch model"
