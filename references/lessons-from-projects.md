@@ -930,3 +930,16 @@ third-party all-rights-reserved software):
   wiring harvester into checker.py with proxy rotation is the next step.
 - Backup `mobilerecharge.com` login is Cloudflare Managed Challenge (Turnstile) on
   every supplied proxy and headed Chromium — cannot reverse its card gate yet.
+
+### NOEL (نويل) game-mod menu V18/V19 unlock — 2026-12-26
+
+- `rolxir.lua` = Lua 5.3 bytecode with opcodes 0..29 rotated +17 mod 30 (>=30 stock)
+  and string constants XORed with a 32-byte key restarting at index 0 per string
+  (`112136474657a78d9d8490d8ab008c35261af7e45805b8b31507d02c1e8ff6c8`). The zip is
+  not password-protected; the `.pak` does not need touching.
+- No need to touch HTTP: redirect the verify function's `JMP` to its success path
+  (V18 proto 294 `Show`; V19 proto 2129, raw code offset 857443, instr 53
+  `JMP→143`→`JMP→54`; plus instr 26 `LOADK Bx=15` = `'"ok":true'` and instr 27
+  `SETUPVAL`→`JMP→54` so offline/network-fail also succeeds). Expiry `nil`/0 →
+  unlimited, cache saved, `CV2V_LOCKED=false`.
+- Full notes + exact encoding/verification: `references/noel-unlock-v18-v19.md`.
