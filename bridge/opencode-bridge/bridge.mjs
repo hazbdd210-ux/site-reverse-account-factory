@@ -459,8 +459,34 @@ function safeEqual(a, b) {
 // so responses echo it back (strict-model contract: no model switch visible to
 // the client). Aliases like "deepseek-v4.1-flash:free" or
 // "opencode/deepseek-v4.1-flash-free" route to the same upstream model.
+function hasMediaContent(body) {
+  const seen = new Set();
+  const walk = (v) => {
+    if (!v || typeof v !== "object") return false;
+    if (seen.has(v)) return false;
+    seen.add(v);
+    if (Array.isArray(v)) return v.some(walk);
+    if (v.type === "image" || v.type === "video") return true;
+    const mt = String(v.media_type || v.mime_type || "");
+    if (mt.startsWith("image/") || mt.startsWith("video/")) return true;
+    const src = v.source;
+    if (src && typeof src === "object") {
+      const smt = String(src.media_type || src.mime_type || "");
+      if (smt.startsWith("image/") || smt.startsWith("video/")) return true;
+      if (String(src.type || "") === "base64" && typeof src.data === "string" && smt) return true;
+    }
+    for (const k of Object.keys(v)) if (walk(v[k])) return true;
+    return false;
+  };
+  return walk(body && body.messages);
+}
+
 function pickModel(body) {
   const requested = String(body.model || MODEL).trim();
+  const visionModel = "nemotron-3.5-super-vl-free";
+  if (hasMediaContent(body) && MODELS.includes(visionModel)) {
+    return { route: visionModel, echo: requested };
+  }
   // Claude Code 2.1.358 warns on unrecognized free-model IDs; for known Claude
   // IDs that are not in MODELS, route to the configured bridge model but echo a
   // recognized claude-haiku-5-5 name so the client treats it as a normal model.
@@ -513,11 +539,15 @@ function blocksToOpenAIContent(blocks) {
       const note = "[document omitted: document input is not supported upstream]";
       text += note;
       parts.push({ type: "text", text: note });
-    } else if (b.type === "image") {
+    } else if (b.type === "image" || b.type === "video") {
       const url = imageUrlFor(b);
       if (url) {
         hasImage = true;
         parts.push({ type: "image_url", image_url: { url } });
+      } else {
+        const note = `[${b.type} omitted: unsupported source]`;
+        text += note;
+        parts.push({ type: "text", text: note });
       }
     }
   }
@@ -935,6 +965,9 @@ function buildTransports() {
   const reserveDirect = 1;
   let poolWant = POOL.length ? Math.min(POOL_ATTEMPTS, Math.max(0, MAX_ATTEMPTS - reserveDirect)) : 0;
   const picked = new Set();
+  // Order: direct (server IP) -> proxy pool -> legacy sticky/rotating proxy.
+  // This makes the server's own IP the first hop; proxies are fallback when it gets rate-limited.
+  transports.push({ kind: "direct", url: null });
   for (let i = 0; i < poolWant; i++) {
     const p = pickPoolProxy();
     if (!p || picked.has(p.key)) break;
@@ -942,13 +975,12 @@ function buildTransports() {
     transports.push({ kind: "pool", url: p.url, key: p.key });
   }
   const legacyTotal = PROXY ? PROXY_ATTEMPTS + 1 : 0; // N sticky + 1 rotating
-  const legacyBudget = PROXY ? Math.max(0, Math.min(legacyTotal, MAX_ATTEMPTS - reserveDirect - transports.length)) : 0;
+  const legacyBudget = PROXY ? Math.max(0, Math.min(legacyTotal, MAX_ATTEMPTS - transports.length)) : 0;
   if (PROXY && legacyBudget > 0) {
     const stickyN = Math.max(0, legacyBudget - 1);
     for (let i = 0; i < stickyN; i++) transports.push({ kind: "sticky", url: freshStickyProxy() });
     transports.push({ kind: "rotating", url: freshStickyProxy() });
   }
-  transports.push({ kind: "direct", url: null });
   return transports;
 }
 
@@ -1047,9 +1079,9 @@ async function callUpstream(bodyStr, model, sessionId, sessionKey) {
       } else if (t.kind === "pool") {
         coolPoolProxy(t.key, POOL_COOLDOWN_MS, `status-${res.status}`);
       }
-      if (t.kind === "direct") break;
-      await sleep(50);
-      continue;
+      // direct-first mode: on direct 429/quota fall through to proxies instead of stopping.
+      if (attempts < MAX_ATTEMPTS) { await sleep(50); continue; }
+      break;
     }
 
     if (res.status === 407 && t.kind === "pool") {
@@ -1060,9 +1092,8 @@ async function callUpstream(bodyStr, model, sessionId, sessionKey) {
     }
 
     if (isRetryable(res.status)) {
-      if (t.kind === "direct") break;
-      await sleep(50);
-      continue;
+      if (attempts < MAX_ATTEMPTS) { await sleep(50); continue; }
+      break;
     }
 
     return { error: lastErr };
