@@ -56,7 +56,7 @@
 //
 // Config: config.json next to this file.
 
-import { readFileSync, appendFileSync, chmodSync } from "node:fs";
+import { readFileSync, appendFileSync, chmodSync, statSync } from "node:fs";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -93,6 +93,22 @@ const MAX_ATTEMPTS = cfgInt(CFG.retries, 10, 1, 1000);
 const PROXY_ATTEMPTS = PROXY ? cfgInt(CFG.proxy_attempts, 7, 1, 100) : 0;
 const ATTEMPT_TIMEOUT_MS = cfgInt(CFG.attempt_timeout_ms, 8000, 1000, 600000);
 const NETWORK_FAIL_LIMIT = cfgInt(CFG.network_fail_limit, 3, 1, 100);
+// Static proxy pool: proxies.txt next to this file (one "host:port:user:pass"
+// per line; blank lines and # comments ignored). Requests round-robin across
+// pool proxies; a proxy whose exit IP gets a quota 429 (FreeUsageLimitError),
+// a proxy auth error (407) or repeated network failures is put on cooldown and
+// skipped until it expires. The file is re-read when its mtime/size changes, so
+// proxies can be edited without restarting the bridge. The pool is tried first,
+// then the legacy single-proxy chain (CFG.proxy), then direct.
+const PROXY_FILE = CFG.proxy_file
+  ? (String(CFG.proxy_file).startsWith("/") ? String(CFG.proxy_file) : join(HERE, String(CFG.proxy_file)))
+  : join(HERE, "proxies.txt");
+const POOL_ATTEMPTS = cfgInt(CFG.pool_attempts, 7, 1, 100);
+const POOL_COOLDOWN_MS = cfgInt(CFG.default_cooldown_ms, 900_000, 1_000, 86_400_000);
+const POOL_MAX_COOLDOWN_MS = cfgInt(CFG.max_cooldown_ms, 7_200_000, 1_000, 604_800_000);
+const POOL_NET_FAIL_LIMIT = cfgInt(CFG.pool_net_fail_limit, 2, 1, 100);
+const POOL_NET_COOLDOWN_MS = cfgInt(CFG.pool_net_fail_cooldown_ms, 300_000, 1_000, 86_400_000);
+const SID_LIMIT = cfgInt(CFG.sid_limit, 10, 1, 1000);
 // Idle deadline between upstream body chunks (headers already arrived).
 const BODY_IDLE_TIMEOUT_MS = cfgInt(CFG.stream_idle_timeout_ms, 120000, 1000, 600000);
 try { appendFileSync(LOG_FILE, "", { mode: 0o600 }); chmodSync(LOG_FILE, 0o600); } catch {}
@@ -191,6 +207,142 @@ function freshStickyProxy() {
   }
 }
 
+// ------------------------------------------------------- static proxy pool
+// proxies.txt entries are "host:port:user:pass" (or a full proxy URL). Each
+// entry has a stable key host:port:user; cooldowns and network-failure counts
+// are tracked per key. Credentials are never logged or exposed via /health.
+const poolCooldown = new Map(); // key -> timestamp when the proxy is usable again
+const poolNetFails = new Map(); // key -> consecutive network failures
+let POOL = [];
+let poolSig = "";
+let poolCursor = 0;
+
+function poolLog(note) {
+  try {
+    appendFileSync(LOG_FILE, `${new Date().toISOString()} proxy-pool ${note}\n`);
+  } catch {}
+}
+
+function poolPubKey(key) {
+  // host:port only, safe for logs (no username/password)
+  const p = String(key).split(":");
+  return p.length >= 2 ? `${p[0]}:${p[1]}` : "proxy";
+}
+
+function parseProxyLine(raw) {
+  const line = raw.trim();
+  if (!line || line.startsWith("#")) return null;
+  try {
+    let u;
+    if (line.includes("://")) {
+      u = new URL(line);
+    } else {
+      const parts = line.split(":");
+      if (parts.length === 2) {
+        u = new URL(`http://${parts[0]}:${Number(parts[1])}`);
+      } else if (parts.length >= 4) {
+        const host = parts[0];
+        const port = Number(parts[1]);
+        const user = parts[2];
+        const pass = parts.slice(3).join(":");
+        u = new URL(`http://${encodeURIComponent(user)}:${encodeURIComponent(pass)}@${host}:${port}`);
+      } else {
+        return null;
+      }
+    }
+    if (!u.hostname || !u.port || !/^\d+$/.test(u.port)) return null;
+    if (u.protocol !== "http:" && u.protocol !== "https:") return null;
+    u.protocol = "http:"; // pool entries are HTTP proxies (plain or CONNECT)
+    const key = `${u.hostname}:${u.port}:${u.username}`;
+    return { key, url: u.toString() };
+  } catch {
+    return null;
+  }
+}
+
+// Reload the pool when proxies.txt changes (mtime or size). Safe to call often;
+// a missing file simply yields an empty pool (legacy proxy chain still works).
+function loadProxyPool() {
+  let st = null;
+  try { st = statSync(PROXY_FILE); } catch {}
+  const sig = st ? `${st.mtimeMs}:${st.size}` : "";
+  if (sig === poolSig) return;
+  poolSig = sig;
+  const next = [];
+  const seen = new Set();
+  if (st) {
+    try {
+      for (const raw of readFileSync(PROXY_FILE, "utf8").split(/\r?\n/)) {
+        const p = parseProxyLine(raw);
+        if (p && !seen.has(p.key)) { seen.add(p.key); next.push(p); }
+      }
+    } catch {}
+  }
+  // Drop state for entries removed from the file; reset the cursor if the set changed.
+  const oldKeys = new Set(POOL.map((p) => p.key));
+  const newKeys = new Set(next.map((p) => p.key));
+  for (const k of [...poolCooldown.keys()]) if (!newKeys.has(k)) poolCooldown.delete(k);
+  for (const k of [...poolNetFails.keys()]) if (!newKeys.has(k)) poolNetFails.delete(k);
+  let changed = false;
+  if (oldKeys.size !== newKeys.size) changed = true;
+  else for (const k of newKeys) if (!oldKeys.has(k)) { changed = true; break; }
+  if (changed) poolCursor = 0;
+  POOL = next;
+  poolLog(`loaded count=${POOL.length} file=${PROXY_FILE}`);
+}
+
+// Next round-robin proxy that is not cooling down. If every proxy is cooling
+// down, return the one that recovers first so the caller still gets real
+// upstream feedback instead of an instant error.
+function pickPoolProxy() {
+  if (!POOL.length) return null;
+  const now = Date.now();
+  for (let n = 0; n < POOL.length; n++) {
+    const idx = (poolCursor + n) % POOL.length;
+    const until = poolCooldown.get(POOL[idx].key) || 0;
+    if (until > now) continue;
+    poolCursor = (idx + 1) % POOL.length;
+    return POOL[idx];
+  }
+  let best = 0;
+  let bestUntil = Infinity;
+  for (let i = 0; i < POOL.length; i++) {
+    const u = poolCooldown.get(POOL[i].key) || 0;
+    if (u < bestUntil) { bestUntil = u; best = i; }
+  }
+  poolCursor = (best + 1) % POOL.length;
+  return POOL[best];
+}
+
+function coolPoolProxy(key, ms, reason) {
+  poolCooldown.set(key, Date.now() + ms);
+  poolNetFails.delete(key);
+  poolLog(`cooldown proxy=${poolPubKey(key)} ms=${ms} reason=${reason}`);
+}
+
+function notePoolNetFail(key) {
+  const n = (poolNetFails.get(key) || 0) + 1;
+  poolNetFails.set(key, n);
+  if (n >= POOL_NET_FAIL_LIMIT) coolPoolProxy(key, POOL_NET_COOLDOWN_MS, "network");
+}
+
+function poolStats() {
+  const now = Date.now();
+  let cooling = 0;
+  for (const p of POOL) if ((poolCooldown.get(p.key) || 0) > now) cooling++;
+  return {
+    file: PROXY_FILE,
+    loaded: POOL.length,
+    available: POOL.length - cooling,
+    cooling,
+    attempts_per_request: POOL_ATTEMPTS,
+    cooldown_ms: POOL_COOLDOWN_MS,
+    max_cooldown_ms: POOL_MAX_COOLDOWN_MS,
+    net_fail_limit: POOL_NET_FAIL_LIMIT,
+    net_cooldown_ms: POOL_NET_COOLDOWN_MS,
+  };
+}
+
 // Stable session id per Claude Code conversation so upstream prompt caching
 // keeps working across turns; the proxy exit still rotates per attempt.
 const SESSION_KEEP = 256;
@@ -236,6 +388,23 @@ function sessionFor(key) {
   }
   return s;
 }
+// Per-SID upstream request counter. The gateway allows 10 upstream requests per
+// SID (every attempt counts, including timeouts and overload 429s); the 11th
+// returns 429 FreeUsageLimitError, which also locks the exit IP it came from.
+// Rotating the SID before the 11th request keeps pool proxies from being burned
+// by the SID wall.
+const sidUse = new Map();
+function sidUsed(sid) {
+  return sidUse.get(sid) || 0;
+}
+function bumpSidUse(sid) {
+  sidUse.set(sid, (sidUse.get(sid) || 0) + 1);
+  if (sidUse.size > 1024) {
+    const oldest = sidUse.keys().next().value;
+    if (oldest !== undefined) sidUse.delete(oldest);
+  }
+}
+
 // Replace the cached SID for a conversation after a FreeUsageLimitError.
 // The gateway enforces a per-SID 10-request wall and locks the SID on that
 // 429, so retries must use a new SID (with a fresh sticky exit IP).
@@ -262,11 +431,11 @@ function attemptLog(idx, total, kind, status, ms, code = "") {
     );
   } catch {}
 }
-function sidRotateLog(idx, total, kind, sid) {
+function sidRotateLog(idx, total, kind, sid, reason = "FreeUsageLimitError") {
   try {
     appendFileSync(
       LOG_FILE,
-      `${new Date().toISOString()} sid-rotate attempt ${idx}/${total} kind=${kind} reason=FreeUsageLimitError new_sid=${sid}\n`
+      `${new Date().toISOString()} sid-rotate attempt ${idx}/${total} kind=${kind} reason=${reason} new_sid=${sid}\n`
     );
   } catch {}
 }
@@ -753,14 +922,36 @@ async function attemptFetch(bodyStr, headers, proxyUrl, timeoutMs) {
   }
 }
 
-// Strict model mode: always the requested model, rotated across fresh exit IPs.
-async function callUpstream(bodyStr, model, sessionId, sessionKey) {
+// Build the per-request transport list: pool proxies first, then the legacy
+// single-proxy chain (sticky exits + 1 rotating exit), then direct. The total
+// stays within MAX_ATTEMPTS so the direct transport is always reachable.
+function buildTransports() {
   const transports = [];
-  if (PROXY) {
-    for (let i = 0; i < PROXY_ATTEMPTS; i++) transports.push({ kind: "sticky", url: freshStickyProxy() });
+  const reserveDirect = 1;
+  let poolWant = POOL.length ? Math.min(POOL_ATTEMPTS, Math.max(0, MAX_ATTEMPTS - reserveDirect)) : 0;
+  const picked = new Set();
+  for (let i = 0; i < poolWant; i++) {
+    const p = pickPoolProxy();
+    if (!p || picked.has(p.key)) break;
+    picked.add(p.key);
+    transports.push({ kind: "pool", url: p.url, key: p.key });
+  }
+  const legacyTotal = PROXY ? PROXY_ATTEMPTS + 1 : 0; // N sticky + 1 rotating
+  const legacyBudget = PROXY ? Math.max(0, Math.min(legacyTotal, MAX_ATTEMPTS - reserveDirect - transports.length)) : 0;
+  if (PROXY && legacyBudget > 0) {
+    const stickyN = Math.max(0, legacyBudget - 1);
+    for (let i = 0; i < stickyN; i++) transports.push({ kind: "sticky", url: freshStickyProxy() });
     transports.push({ kind: "rotating", url: freshStickyProxy() });
   }
   transports.push({ kind: "direct", url: null });
+  return transports;
+}
+
+// Strict model mode: always the requested model, rotated across pool proxies
+// and fresh legacy exit IPs.
+async function callUpstream(bodyStr, model, sessionId, sessionKey) {
+  loadProxyPool();
+  const transports = buildTransports();
 
   let lastErr = { status: 0, detail: "no attempt" };
   let networkFailures = 0;
@@ -772,6 +963,14 @@ async function callUpstream(bodyStr, model, sessionId, sessionKey) {
     if (attempts >= MAX_ATTEMPTS) break;
     attempts++;
 
+    // Rotate the SID proactively before the 11th upstream request on it.
+    if (sidUsed(sessionId) >= SID_LIMIT) {
+      sessionId = rotateSessionFor(sessionKey);
+      sidUse.set(sessionId, 0);
+      sidRotateLog(attempts, transports.length, t.kind, sessionId, "sid-limit");
+    }
+    bumpSidUse(sessionId);
+
     const attemptTimeout = attemptTimeoutFor(bodyStr);
     const tAttempt = Date.now();
     const { res, err, timedOut } = await attemptFetch(bodyStr, upstreamHeaders(sessionId), t.url, attemptTimeout);
@@ -780,16 +979,25 @@ async function callUpstream(bodyStr, model, sessionId, sessionKey) {
     if (err) {
       attemptLog(attempts, transports.length, t.kind, 0, attemptMs, timedOut ? "timeout" : "neterr");
       networkFailures++;
+      if (t.kind === "pool") notePoolNetFail(t.key);
       lastErr = { status: 0, detail: timedOut ? `timeout after ${attemptTimeout}ms` : `${err?.code || err?.name || "Error"}: ${err?.message || err}`, attempts };
       if (t.kind === "direct") break;
-      // Bail out of the proxy exits after repeated network failures and try direct.
-      if (networkFailures >= NETWORK_FAIL_LIMIT && directIdx > i) {
+      // Bail out of the pool exits after repeated network failures and fall
+      // back to the legacy proxy chain; the legacy chain keeps the old rule of
+      // jumping straight to direct once the failure limit is reached.
+      if (networkFailures >= NETWORK_FAIL_LIMIT && t.kind === "pool") {
+        let next = i + 1;
+        while (next < transports.length && transports[next].kind === "pool") next++;
+        i = next - 1;
+      } else if (networkFailures >= NETWORK_FAIL_LIMIT && directIdx > i) {
         i = directIdx - 1;
       } else {
         await sleep(50);
       }
       continue;
     }
+
+    if (t.kind === "pool") poolNetFails.delete(t.key);
 
     if (res.ok) {
       attemptLog(attempts, transports.length, t.kind, res.status, attemptMs);
@@ -821,14 +1029,28 @@ async function callUpstream(bodyStr, model, sessionId, sessionKey) {
     if (res.status === 429 || (res.status === 403 && /abuse|free tier|FreeTier/i.test(detail))) {
       // A FreeUsageLimitError 429 locks both the upstream SID and the exit IP;
       // rotate the pinned conversation SID so the next attempt uses a fresh
-      // SID + fresh sticky exit IP (see
-      // docs/opencode-bridge-full-investigation-2026-12-22.md). Never switch models.
+      // SID + fresh exit IP, and park the pool proxy on cooldown. Never switch
+      // models (see docs/opencode-bridge-full-investigation-2026-12-22.md).
       if (res.status === 429 && /FreeUsageLimitError|free usage limit/i.test(detail)) {
+        if (t.kind === "pool") {
+          // Retry-After (~3600-4500s) approximates the per-exit-IP quota window.
+          const ra = parseRetryAfter(res);
+          coolPoolProxy(t.key, Math.min(POOL_MAX_COOLDOWN_MS, Math.max(POOL_COOLDOWN_MS, ra)), "quota");
+        }
         sessionId = rotateSessionFor(sessionKey);
         sidRotateLog(attempts, transports.length, t.kind, sessionId);
+      } else if (t.kind === "pool") {
+        coolPoolProxy(t.key, POOL_COOLDOWN_MS, `status-${res.status}`);
       }
       if (t.kind === "direct") break;
       await sleep(50);
+      continue;
+    }
+
+    if (res.status === 407 && t.kind === "pool") {
+      // Proxy authentication failed for this entry; park it and try another.
+      coolPoolProxy(t.key, POOL_COOLDOWN_MS, "status-407");
+      if (attempts < MAX_ATTEMPTS) await sleep(50);
       continue;
     }
 
@@ -933,6 +1155,7 @@ function upstreamErrorResponse(e, model, bodyBytes) {
 }
 
 // ---------------------------------------------------------------- server
+loadProxyPool();
 Bun.serve({
   hostname: HOST,
   port: PORT,
@@ -942,6 +1165,7 @@ Bun.serve({
     const path = url.pathname;
 
     if (req.method === "GET" && path === "/health") {
+      loadProxyPool();
       return Response.json({
         ok: true,
         model: MODEL,
@@ -949,6 +1173,8 @@ Bun.serve({
         proxy: !!PROXY,
         auth: !!AUTH,
         proxy_attempts: PROXY_ATTEMPTS,
+        proxy_pool: poolStats(),
+        sid_limit: SID_LIMIT,
         attempt_timeout_ms: ATTEMPT_TIMEOUT_MS,
         stream_idle_timeout_ms: BODY_IDLE_TIMEOUT_MS,
         user_agent: UA_VERSION,
@@ -1329,5 +1555,6 @@ Bun.serve({
 console.log(
   `opencode-bridge listening on http://${HOST}:${PORT} model=${MODEL} ` +
   `chain=${MODELS.join(",")} proxy=${PROXY ? "on" : "off"} auth=${AUTH ? "on" : "off"} ` +
-  `proxy_attempts=${PROXY_ATTEMPTS} timeout_ms=${ATTEMPT_TIMEOUT_MS}`
+  `proxy_attempts=${PROXY_ATTEMPTS} proxy_pool=${POOL.length} pool_attempts=${POOL_ATTEMPTS} ` +
+  `sid_limit=${SID_LIMIT} timeout_ms=${ATTEMPT_TIMEOUT_MS}`
 );
