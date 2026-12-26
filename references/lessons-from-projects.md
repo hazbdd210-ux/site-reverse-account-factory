@@ -210,9 +210,18 @@ next run should not re-learn. No secrets/tokens/cookies here.
   IP still has its own 40-request bucket. A quota 429 locks both the SID and exit IP (>93.6 min
   quiet observed); Retry-After 3600–4500 is randomized/advisory, not recovery time.
 - Working implementation for Claude Code: `/opt/opencode-bridge/` (Bun bridge on 127.0.0.1:5052,
-  Anthropic `/v1/messages` -> gateway, launches via `/usr/local/bin/claude-oc`,
-  systemd unit `opencode-bridge.service`). Verified: `claude -p`, streaming, Read tool call,
+  Anthropic `/v1/messages` -> gateway, systemd unit `opencode-bridge.service`). Since 2026-12-26 the
+  normal `claude` CLI uses it via `/root/.claude/settings.json` `env` block (`ANTHROPIC_BASE_URL` etc.);
+  the old `claude-oc` wrapper was removed. Note: settings.json `env` overrides process env, so
+  `env -i ... claude` still picks up the bridge. Verified: `claude -p`, streaming, Read tool call,
   parallel calls, alternate models.
+- Static proxy pool (added 2026-12-26): `proxies.txt` (`host:port:user:pass` per line, mode 600) is
+  hot-reloaded by mtime/size; `buildTransports()` round-robins up to `pool_attempts` (7) uncooled
+  exit proxies, then legacy op.wtf sticky/rotating, then direct. Quota 429 / 403 / 407 / repeated
+  network failures cool the proxy (`default_cooldown_ms` 10 min .. `max_cooldown_ms` 2 h, quota uses
+  Retry-After clamped). SID is proactively rotated after `sid_limit` (10) uses so request #11 never
+  burns a quota lock. `/health` exposes `proxy_pool` counts only (never credentials). Pool file is
+  deliberately NOT committed to the skill repo.
 - Dead ends tried: replaying the exact captured CLI body via curl/Python (429 -> transport gate),
   /etc/hosts MITM capture (responses are 429 anyway unless shape matches), raw TCP relay of the
   CLI connection (passes only for the CLI itself).
