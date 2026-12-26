@@ -200,3 +200,10 @@ curl http://127.0.0.1:5052/health
 
 See `/tmp/opencode-findings.md` for the full measurement log and `/tmp/ref-analysis.md` for the
 reference-repo comparison.
+
+
+## Performance / routing notes (2026-12-26)
+- Transport order: direct server IP first, then proxy pool, then legacy proxy. This keeps latency low when server IP is healthy and falls back on quota/429.
+- Proxy pool scoring: recently successful proxies are preferred; failed/cooling proxies are deprioritized. Cooldown/fail/success state persists to `proxy-state.json` (no secrets).
+- Image/video requests are auto-routed to `nemotron-3.5-super-vl-free` when present in `models` (best-effort; depends on upstream/media support).
+- Tuning for speed: lower `attempt_timeout_ms`, `pool_attempts`, `proxy_attempts`, `retries`, and set `pool_net_fail_limit=1` to skip dead proxies faster.

@@ -56,7 +56,7 @@
 //
 // Config: config.json next to this file.
 
-import { readFileSync, appendFileSync, chmodSync, statSync } from "node:fs";
+import { readFileSync, appendFileSync, chmodSync, statSync, writeFileSync, renameSync } from "node:fs";
 import { createHash, timingSafeEqual } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -211,11 +211,65 @@ function freshStickyProxy() {
 // proxies.txt entries are "host:port:user:pass" (or a full proxy URL). Each
 // entry has a stable key host:port:user; cooldowns and network-failure counts
 // are tracked per key. Credentials are never logged or exposed via /health.
+const STATE_FILE = join(HERE, "proxy-state.json");
 const poolCooldown = new Map(); // key -> timestamp when the proxy is usable again
 const poolNetFails = new Map(); // key -> consecutive network failures
+const poolLastOk = new Map(); // key -> last success timestamp
 let POOL = [];
 let poolSig = "";
 let poolCursor = 0;
+let stateDirty = false;
+let stateSaveTimer = null;
+
+function loadProxyState() {
+  try {
+    const d = JSON.parse(readFileSync(STATE_FILE, "utf8"));
+    const now = Date.now();
+    if (d && typeof d === "object") {
+      if (d.cooldowns && typeof d.cooldowns === "object") {
+        for (const [k, v] of Object.entries(d.cooldowns)) {
+          const until = Number(v) || 0;
+          if (until > now) poolCooldown.set(k, until);
+        }
+      }
+      if (d.netFails && typeof d.netFails === "object") {
+        for (const [k, v] of Object.entries(d.netFails)) {
+          const n = Number(v) || 0;
+          if (n > 0) poolNetFails.set(k, n);
+        }
+      }
+      if (d.lastOk && typeof d.lastOk === "object") {
+        for (const [k, v] of Object.entries(d.lastOk)) {
+          const ts = Number(v) || 0;
+          if (ts > 0) poolLastOk.set(k, ts);
+        }
+      }
+      if (Number.isFinite(Number(d.cursor))) poolCursor = Math.max(0, Math.floor(Number(d.cursor)));
+    }
+  } catch {}
+}
+
+function scheduleProxyStateSave() {
+  stateDirty = true;
+  if (stateSaveTimer) return;
+  stateSaveTimer = setTimeout(() => {
+    stateSaveTimer = null;
+    if (!stateDirty) return;
+    stateDirty = false;
+    try {
+      const obj = { version: 1, saved_at: new Date().toISOString(), cursor: poolCursor, cooldowns: {}, netFails: {}, lastOk: {} };
+      const now = Date.now();
+      for (const [k, v] of poolCooldown.entries()) if (v > now) obj.cooldowns[k] = v;
+      for (const [k, v] of poolNetFails.entries()) if (v > 0) obj.netFails[k] = v;
+      for (const [k, v] of poolLastOk.entries()) if (v > 0) obj.lastOk[k] = v;
+      const tmp = STATE_FILE + ".tmp";
+      writeFileSync(tmp, JSON.stringify(obj));
+      chmodSync(tmp, 0o600);
+      renameSync(tmp, STATE_FILE);
+    } catch {}
+  }, 1000);
+  if (stateSaveTimer && typeof stateSaveTimer.unref === "function") stateSaveTimer.unref();
+}
 
 function poolLog(note) {
   try {
@@ -297,13 +351,26 @@ function loadProxyPool() {
 function pickPoolProxy() {
   if (!POOL.length) return null;
   const now = Date.now();
+  // Prefer proxies that worked recently (score) and skip ones failing/cooling.
+  let bestIdx = -1;
+  let bestScore = -Infinity;
   for (let n = 0; n < POOL.length; n++) {
     const idx = (poolCursor + n) % POOL.length;
-    const until = poolCooldown.get(POOL[idx].key) || 0;
+    const key = POOL[idx].key;
+    const until = poolCooldown.get(key) || 0;
     if (until > now) continue;
-    poolCursor = (idx + 1) % POOL.length;
-    return POOL[idx];
+    const lastOk = poolLastOk.get(key) || 0;
+    const fails = poolNetFails.get(key) || 0;
+    // recency bonus decays over 10 minutes; failures penalize.
+    const recency = lastOk ? Math.max(0, 600000 - (now - lastOk)) : 0;
+    const score = recency - fails * 120000 - n * 10;
+    if (score > bestScore) { bestScore = score; bestIdx = idx; }
   }
+  if (bestIdx >= 0) {
+    poolCursor = (bestIdx + 1) % POOL.length;
+    return POOL[bestIdx];
+  }
+  // all cooling: pick the one that recovers soonest
   let best = 0;
   let bestUntil = Infinity;
   for (let i = 0; i < POOL.length; i++) {
@@ -318,23 +385,44 @@ function coolPoolProxy(key, ms, reason) {
   poolCooldown.set(key, Date.now() + ms);
   poolNetFails.delete(key);
   poolLog(`cooldown proxy=${poolPubKey(key)} ms=${ms} reason=${reason}`);
+  scheduleProxyStateSave();
 }
 
 function notePoolNetFail(key) {
   const n = (poolNetFails.get(key) || 0) + 1;
   poolNetFails.set(key, n);
   if (n >= POOL_NET_FAIL_LIMIT) coolPoolProxy(key, POOL_NET_COOLDOWN_MS, "network");
+  else scheduleProxyStateSave();
+}
+
+function notePoolSuccess(key) {
+  let changed = false;
+  if (poolNetFails.has(key)) { poolNetFails.delete(key); changed = true; }
+  if (poolCooldown.has(key)) { poolCooldown.delete(key); changed = true; }
+  poolLastOk.set(key, Date.now());
+  // prune lastOk occasionally
+  if (poolLastOk.size > 5000) {
+    const keep = new Set(POOL.map(p=>p.key));
+    for (const k of [...poolLastOk.keys()]) if (!keep.has(k)) poolLastOk.delete(k);
+  }
+  if (changed || (poolLastOk.size % 10 === 0)) scheduleProxyStateSave();
 }
 
 function poolStats() {
   const now = Date.now();
   let cooling = 0;
-  for (const p of POOL) if ((poolCooldown.get(p.key) || 0) > now) cooling++;
+  let recentOk = 0;
+  for (const p of POOL) {
+    if ((poolCooldown.get(p.key) || 0) > now) cooling++;
+    const lok = poolLastOk.get(p.key) || 0;
+    if (lok && (now - lok) < 600000) recentOk++;
+  }
   return {
     file: PROXY_FILE,
     loaded: POOL.length,
     available: POOL.length - cooling,
     cooling,
+    recent_ok_10m: recentOk,
     attempts_per_request: POOL_ATTEMPTS,
     cooldown_ms: POOL_COOLDOWN_MS,
     max_cooldown_ms: POOL_MAX_COOLDOWN_MS,
@@ -1018,7 +1106,12 @@ async function callUpstream(bodyStr, model, sessionId, sessionKey) {
       networkFailures++;
       if (t.kind === "pool") notePoolNetFail(t.key);
       lastErr = { status: 0, detail: timedOut ? `timeout after ${attemptTimeout}ms` : `${err?.code || err?.name || "Error"}: ${err?.message || err}`, attempts };
-      if (t.kind === "direct") break;
+      // direct-first: a direct network failure should fall back to proxy pool.
+      if (t.kind === "direct") {
+        networkFailures = 0;
+        if (attempts < MAX_ATTEMPTS) { await sleep(50); continue; }
+        break;
+      }
       // Bail out of the pool exits after repeated network failures and fall
       // back to the legacy proxy chain; the legacy chain keeps the old rule of
       // jumping straight to direct once the failure limit is reached.
@@ -1038,6 +1131,7 @@ async function callUpstream(bodyStr, model, sessionId, sessionKey) {
 
     if (res.ok) {
       attemptLog(attempts, transports.length, t.kind, res.status, attemptMs);
+      if (t.kind === "pool") notePoolSuccess(t.key);
       return { res, model, attempts };
     }
 
@@ -1191,6 +1285,7 @@ function upstreamErrorResponse(e, model, bodyBytes) {
 }
 
 // ---------------------------------------------------------------- server
+loadProxyState();
 loadProxyPool();
 Bun.serve({
   hostname: HOST,
