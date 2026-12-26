@@ -155,6 +155,8 @@ const BYTE_CAP = {
   "flint-v1.1-free": 4_000_000,
   "iceman-free": 4_000_000,
   "nemotron-3.5-lightning-free": 4_000_000,
+  "nemotron-3.5-super-vl-free": 4_000_000,
+  "muse-ember-1.1-free": 8_000_000,
   "subq-savant-1.4-free": 8_000_000,
 };
 const outputCapFor = (model) => OUTPUT_CAP[model] ?? 200000;
@@ -572,8 +574,15 @@ function hasMediaContent(body) {
 function pickModel(body) {
   const requested = String(body.model || MODEL).trim();
   const visionModel = "nemotron-3.5-super-vl-free";
+  // Auto-route media requests to VL model only when request is small enough for it.
+  // Very large multimodal sessions can exceed VL body cap; keep default model in that case.
   if (hasMediaContent(body) && MODELS.includes(visionModel)) {
-    return { route: visionModel, echo: requested };
+    try {
+      const bytes = Buffer.byteLength(JSON.stringify(body));
+      if (bytes <= byteCapFor(visionModel)) return { route: visionModel, echo: requested };
+    } catch {
+      // fall through to normal routing
+    }
   }
   // Claude Code 2.1.358 warns on unrecognized free-model IDs; for known Claude
   // IDs that are not in MODELS, route to the configured bridge model but echo a
