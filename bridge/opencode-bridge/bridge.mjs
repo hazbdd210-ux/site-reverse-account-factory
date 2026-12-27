@@ -574,6 +574,16 @@ function hasMediaContent(body) {
 function pickModel(body) {
   const requested = String(body.model || MODEL).trim();
   const visionModel = "nemotron-3.5-super-vl-free";
+  const aliases = {
+    "vision": visionModel,
+    "vl": visionModel,
+    "nemotron-vl": visionModel,
+    "nemotron-3.5-super-vl-free": visionModel,
+  };
+  const reqNorm = requested.toLowerCase();
+  if (aliases[reqNorm] && MODELS.includes(visionModel)) {
+    return { route: visionModel, echo: requested };
+  }
   // Auto-route media requests to VL model only when request is small enough for it.
   // Very large multimodal sessions can exceed VL body cap; keep default model in that case.
   if (hasMediaContent(body) && MODELS.includes(visionModel)) {

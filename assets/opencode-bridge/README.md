@@ -207,3 +207,33 @@ reference-repo comparison.
 - Proxy pool scoring: recently successful proxies are preferred; failed/cooling proxies are deprioritized. Cooldown/fail/success state persists to `proxy-state.json` (no secrets).
 - Image/video requests are auto-routed to `nemotron-3.5-super-vl-free` when present in `models` (best-effort; depends on upstream/media support).
 - Tuning for speed: lower `attempt_timeout_ms`, `pool_attempts`, `proxy_attempts`, `retries`, and set `pool_net_fail_limit=1` to skip dead proxies faster.
+
+## Vision / image / video (Nemotron 3.5 Super VL)
+
+Model: `nemotron-3.5-super-vl-free` (already in `config.json` models).
+
+Use it in 3 ways:
+1. **Explicit model** (recommended): set `"model":"nemotron-3.5-super-vl-free"` (or alias `"vision"`/`"vl"`) in the API request.
+2. **Auto-route**: if a request contains image/video blocks and the request size is within VL limits, bridge routes it to `nemotron-3.5-super-vl-free` automatically.
+3. **Claude Code**: keep default model as-is for normal coding; for vision tasks send explicit model via API/client that supports model override.
+
+Anthropic-style image block example (works through bridge):
+```json
+{
+  "model": "nemotron-3.5-super-vl-free",
+  "max_tokens": 256,
+  "messages": [{
+    "role": "user",
+    "content": [
+      {"type":"text","text":"صف الصورة بإيجاز"},
+      {"type":"image","source":{"type":"base64","media_type":"image/jpeg","data":"<BASE64>"}}
+    ]
+  }]
+}
+```
+
+Notes:
+- Bridge maps image/video blocks to OpenAI `image_url` content for upstream.
+- Video is best-effort (depends on upstream/model support and payload size). For reliable results prefer image frames or a small image/video input.
+- Large media conversations may exceed VL cap; bridge falls back to default text model to avoid 400 "too long".
+- Quick test: `curl -s http://127.0.0.1:5052/v1/models` should list `nemotron-3.5-super-vl-free`.
