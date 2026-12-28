@@ -151,31 +151,29 @@ Verified facts (full manual + evidence: `references/opencode-bridge.md`,
   with neutral schemas, `stream:true`. Violations return 429
   `FreeUsageLimitError` — identical to quota 429; check shape before blaming
   quota.
-- **Attempt chain:** 7 fresh sticky exits + 1 rotating + 1 direct = 9
-  transports (`proxy_attempts=7`, `retries=10`, `network_fail_limit=3`);
-  body-scaled header timeout `min(180s, 8s + 2s/100KB)`; ignores Retry-After.
-  Strict same-model, echoes requested model; never switches models.
-- **Quota (verified 2026-12-22 full investigation):** two independent limits,
+- **Attempt chain (current bridge.mjs):** build order is `direct` first, then
+  static pool proxies from `proxy_file` (`pool_attempts`, default 7), then
+  legacy sticky/rotating proxies from `config.proxy` (`proxy_attempts`), capped
+  by `retries`. The historical 9-transport layout (7 sticky + 1 rotating + 1
+  direct) is only the legacy chain when no pool is configured. Body-scaled
+  header timeout `min(180s, 8s + 2s/100KB)`; ignores Retry-After. Strict
+  same-model, echoes requested model; never switches models.
+- **Quota (verified 2026-12-22 full investigation; treat as observed, re-verify):** two independent limits,
   both count-based — **per upstream session ID: exactly 10 upstream requests,
   #11 → 429 `FreeUsageLimitError` regardless of exit IP (the #11 wall;
   timeouts and overload 429s count)** and **per exit IP: 40 requests/window,
   shared across all free models**; no global/ASN/rate limit observed. A
   `FreeUsageLimitError` 429 locks **both** the session ID and exit IP for
   >93.6 min quiet; Retry-After 3600–4500 is randomized/advisory, NOT recovery
-  time. Overload `server_error` 429 (ra ~7–11) does not lock. Before the
-  2026-12-22 fix the bridge pinned one SID per conversation
-  (`sessionFor(conversationKey)`) and rotated only fresh IPs across 9
-  transports, so after request #11 all 9 attempts reused the locked SID and
-  each 429 poisoned another IP; all-9 429 → 500 `api_error` +
-  `x-should-retry: true`; Claude Code silently retried 10× (11×500, 99
-  upstream 429s, ~336–354 s) then exited 1 with generic `API Error: 500`.
-  **Fixed 2026-12-22:** `callUpstream` now calls `rotateSessionFor(key)` on
-  any 429 matching `FreeUsageLimitError|free usage limit` — it generates a
-  new `sessionID()`, replaces the conversation-key cache entry (so later
-  requests use it), logs `sid-rotate`, and continues to the next transport
-  with a fresh sticky exit IP. Verified: 20/20 sequential HTTP 200 (no 500),
-  CC 15-file E2E exit 0 with no visible 500/429. See
-  `references/opencode-bridge-full-investigation-2026-12-22.md`.
+  time. Overload `server_error` 429 (ra ~7–11) does not lock.
+  **Fixes in current bridge:** on matching 429 `FreeUsageLimitError|free usage limit`
+  the bridge calls `rotateSessionFor(key)` (fresh SID, logs `sid-rotate`) and
+  retries on the next transport; it also proactively rotates near `sid_limit`
+  (default 10). Pool proxies have cooldown/health tracking (`proxy_file`,
+  `pool_attempts`, `default_cooldown_ms`, etc.). If every attempt returns 429,
+  bridge returns 500 `api_error` + `x-should-retry: true`. See
+  `references/opencode-bridge-full-investigation-2026-12-22.md` and
+  `references/opencode-bridge-2026-12-25-verification.md`.
 - **Errors:** context overflow / local byte cap → 400 `invalid_request_error`
   `prompt is too long: N tokens > M maximum` (triggers Claude Code compaction);
   upstream 403 abuse/free-tier (retried) → 500 `api_error` + `x-should-retry: true`;
@@ -186,12 +184,10 @@ Verified facts (full manual + evidence: `references/opencode-bridge.md`,
 - **Secrets:** `config.json` mode 600 holds auth token + proxy password; never
   print/zip it; redact proxy password as `op-...REDACTED...`. Don't overwrite
   `/root/.claude/settings.json`.
-- **Testing:** scripts `/root/tests/ip_burn.mjs`, `probe429.mjs`,
-  `quota_burn.mjs`, `full_inv.mjs` (copies in `scripts/opencode_bridge_*.mjs`);
-  throttle ≥1 s for quota tests, log exit IP per request via ipify on the same
-  sticky sid (sticky mapping is long-lived but not permanent: measured stable
-  at 22m17s–93m36s after sid creation, changed by 2h03m36s–2h25m24s; a fresh
-  `-sid-` can collide with a previously poisoned IP); fix one variable per
+- **Testing:** repo scripts `scripts/opencode_bridge_{probe429,quota_burn,ip_burn,full_inv}.mjs` (same logic as the historical `/root/tests/*` names); they resolve config from `$BRIDGE_CONFIG` or local `config.json` / `/opt/opencode-bridge/config.json`.
+  Throttle ≥1 s for quota tests, log exit IP per request via ipify on the same
+  sticky sid (sticky mapping is long-lived but not permanent; a fresh `-sid-`
+  can collide with a previously poisoned IP). Fix one variable per
   test; a fresh SID + fresh IP is the clean control; do not poll a locked
   IP/SID; restore any temporary test hook and verify baseline.
 
@@ -293,7 +289,7 @@ defaults `accounts/` and `outputs/` next to itself.
 | HTTP 429/403 + `x-vercel-mitigated: challenge` / `x-vercel-challenge-token` | Real-browser clearance; wait for httpOnly `_vcrcs`, export cookies. Legacy Python PoW POST returns 400/705/708 (don't ship it as solver). See `references/vercel-challenge-v2.md` |
 | Clerk auth host `clerk.<domain>`; cookies `__client` / `__client_uat` / `__session` | `POST /v1/client/sign_ins` → first/second factor → session `/touch` + `/tokens` → handshake; Chrome-like headers required (bare urllib = 403); script reviewed has no sign-up. See `references/clerk-auth-flow.md` |
 | Chat POST needs Kasada `x-is-human` / SSE stream / model dropdown | Hidden Playwright engine + route intercept + fetch hook; guest flow live-tested (OK in 1.8 s; 57 SSE events captured); watch duplicate-submit retry. See `references/kasada-playwright-sse.md` |
-| Need sticky IP per account / Turnstile IP burned | ipfoxy **sticky** = `customer-...-cc-<CC>-sessid-<name>-ttl-30` (same exit for ttl minutes; works over HTTP and `socks5h://`); `-sid-<name>` rotates per request (a fresh `-sessid-<hex>-ttl-30` per solve = stable IP per solve); op.wtf `sid-<name>` was down on 2026-12-23 (health-check with `curl -x <proxy> https://api.ipify.org` before use); verify exit IP via ipify (`references/proxy-and-bridge.md`) |
+| Need sticky IP per account / Turnstile IP burned | Use a **sticky residential** session (provider-specific). ipfoxy sticky observed pattern: `...-sessid-<name>-ttl-30` (stable for TTL; HTTP or `socks5h://`); `-sid-` rotated per request in 2026-12-23 tests. op.wtf had a 2026-12-23 outage and was reported dead from one VPS on 2026-12-25 — treat proxy claims as dated; health-check before use: `curl -x <proxy> https://api.ipify.org`. Verify exit IP via ipify (`references/proxy-and-bridge.md`). |
 | TanStack Start app (`/_serverFn/<hash>`, `x-tss-serialized`) | Seroval JSON codec + server fn client (`references/tanstack-seroval-api.md`) |
 | Signup needs Turnstile but API runs on Worker/CI (no browser) | remote Turnstile solver over HTTP: `POST /turnstile {url, sitekey, action?}` + `X-API-Key`; match the site's widget `action`; sites keeping the token in React state need explicit render, not the generic `{url}` flow (`references/turnstile-remote-solver.md`) |
 | User wants the client as a hosted API on Cloudflare | port to Pages Functions (JS): seroval codec, fetch, secrets, KV (`references/cloudflare-pages-functions-port.md`) |
