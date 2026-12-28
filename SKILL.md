@@ -329,9 +329,9 @@ defaults `accounts/` and `outputs/` next to itself.
 - Read `references/vercel-challenge-v2.md` when a site answers 429/403 with `x-vercel-challenge-token` (legacy Python PoW rejected; browser `_vcrcs` clearance + tested helper).
 - Read `references/clerk-auth-flow.md` for Clerk prebuilt auth (sign_ins status machine, OTP, session tokens + handshake, multi-account jars).
 - Read `references/kasada-playwright-sse.md` for Kasada `x-is-human`, hidden Playwright chat engines, and SSE fetch hooks.
-- Read `references/opencode-bridge.md` for the complete local OpenCode free-gateway ↔ Anthropic bridge manual (topology, config, HTTP API, model/byte/token limits, translation, session ids, 9-transport rotation chain, error mapping, gateway UA lanes/shape gates, per-session-ID 10-request #11 wall + SID/IP double lock + per-IP 40-request quota, Claude Code setup/retry behavior, code map, operational checklist). Evidence appendices: `references/opencode-bridge-full-investigation-2026-12-22.md` (10-phase empirical investigation), `references/opencode-bridge-protocol-audit-2026-12-22.md` (protocol audit → 1,287-line hardened bridge), `references/opencode-bridge-test-429.md` (Dec 21 429/rotation proof), `references/opencode-bridge-test-quota.md` (Dec 22 per-IP 40 verdict; per-session claims superseded).
-- Read `references/bridge-anything/SKILL.md` (+ `references/bridge-anything-integration.md`) when building a REST/MCP/CLI bridge to legacy/on-prem software without an API; details in `references/bridge-anything/references/{bridge-blueprint,find-the-data,legal-and-data-protection,publish-to-opencoupler}.md`.
-- Read `references/proxy-and-bridge.md` when the signup must run through a sticky proxy (includes live provider cheat-sheets: ipfoxy, op.wtf, aeon — URL shapes, sticky/geo usernames, burnt-IP rule, health probe; ipfoxy SOCKS5 with `-sessid-<name>-ttl-30` (sticky; `-sid-` rotates per request) is the current solver proxy, op.wtf had an outage on 2026-12-23 — health-check before use; op.wtf section also feeds the opencode-bridge pool).
+- Read `references/opencode-bridge.md` for the complete local OpenCode free-gateway ↔ Anthropic bridge manual (topology, config, HTTP API, model/byte/token limits, translation, session ids, transport/pool/SID-rotation chain, error mapping, gateway UA lanes/shape gates, per-session-ID 10-request #11 wall + SID/IP double lock + per-IP 40-request quota, Claude Code setup/retry behavior, code map, operational checklist). Evidence appendices: `references/opencode-bridge-full-investigation-2026-12-22.md`, `references/opencode-bridge-protocol-audit-2026-12-22.md`, `references/opencode-bridge-test-429.md`, `references/opencode-bridge-test-quota.md`, `references/opencode-bridge-2026-12-25-verification.md` (2026-12-25 live verdict/hardening notes; treat as observed evidence).
+- Read `references/bridge-anything/SKILL.md` (+ `references/bridge-anything-integration.md`) when building a REST/MCP/CLI bridge to legacy/on-prem software without an API; details in `references/bridge-anything/references/bridge-blueprint.md`, `references/bridge-anything/references/find-the-data.md`, `references/bridge-anything/references/legal-and-data-protection.md`, `references/bridge-anything/references/publish-to-opencoupler.md`.
+- Read `references/proxy-and-bridge.md` when the signup must run through a sticky proxy (provider URL shapes, sticky/geo usernames, burnt-IP rule, health probe). Proxy/provider availability is time-sensitive: health-check first (`curl -x <proxy> https://api.ipify.org`) and record the date when you rely on a specific provider claim.
 - Read `references/tanstack-seroval-api.md` for post-signup / SPA server-function APIs.
 - Read `references/turnstile-remote-solver.md` when Turnstile must be solved by a remote browser service (VPS) or from a Cloudflare Worker.
 - Read `references/emailnator-full-client.md` for the full Emailnator client (domain/alias types, CAPTCHA/locked rows, CLI).
@@ -347,18 +347,13 @@ defaults `accounts/` and `outputs/` next to itself.
 - Copy patterns from `assets/templates/` when generating new files: `turnstile_service.py` = ready FastAPI remote Turnstile service; `vercel_clearance.py` = live-tested browser `_vcrcs` clearance helper; `clerk_auth.py` = Clerk sign-in/OTP/handshake client; `sse_fetch_hook.js` = live-tested SSE fetch hook.
 - Before pushing, optionally run the `reverse-skill-reviewer` subagent (template: `assets/templates/skill-reviewer-agent.md`, installed at `~/.claude/agents/reverse-skill-reviewer.md`) to review the skill for outdated / contradictory / missing content.
 
-## Keeping this skill updated (required)
+## Keeping this skill updated (safe maintenance)
 
-This skill is a living document maintained by the assistant across sessions:
-
-- After every engagement, append new site patterns, endpoint formats, error
-  codes, pricing/trial rules, captcha/proxy findings and "what not to do
-  again" to `references/lessons-from-projects.md` (no secrets/cookies/tokens).
-- When a new reusable pattern emerges (new wire format, auth provider, captcha
-  variant, bundle-discovery trick), add or extend a `references/*.md` file and
-  link it from the "Required reference files" list above.
-- Update the decision tree if a new site type was encountered.
-- Keep `SKILL.md` short: details live in `references/`.
+- Update this skill only when you have new **evidence** (captured request/response, verified script output, or official doc URL). Do not guess endpoints/limits.
+- Never store secrets/tokens/cookies/real accounts in skill files. Redact credentials; keep `.env`/`config.json` patterns ignored.
+- Record reusable, non-secret learnings in `references/lessons-from-projects.md` and add/extend a focused `references/*.md` when a pattern is reusable.
+- Prefer updating the canonical reference over duplicating facts in SKILL.md. Mark volatile/provider claims with an observed date.
+- Do not auto-commit/push skill changes unless the user explicitly asked. If asked to publish, run a secret scan and review diff first.
 
 ## Delivery style
 
