@@ -344,7 +344,8 @@ defaults `accounts/` and `outputs/` next to itself.
 - Read `references/cloudflare-pages-functions-port.md` for porting a Python creator/client to Cloudflare Pages Functions + deploying from Termux.
 - Read `references/lessons-from-projects.md` for pitfalls already solved on real sites.
 - Copy patterns from `assets/templates/` when generating new files: `turnstile_service.py` = ready FastAPI remote Turnstile service; `vercel_clearance.py` = live-tested browser `_vcrcs` clearance helper; `clerk_auth.py` = Clerk sign-in/OTP/handshake client; `sse_fetch_hook.js` = live-tested SSE fetch hook.
-- Before pushing, optionally run the `reverse-skill-reviewer` subagent (template: `assets/templates/skill-reviewer-agent.md`, installed at `~/.claude/agents/reverse-skill-reviewer.md`) to review the skill for outdated / contradictory / missing content.
+- Use `assets/templates/agents/` for the multi-agent swarm (recon/capture/auth/challenge/verification/post-signup/implementer/skeptic/freshness-safety). Install/copy templates into `~/.claude/agents/` only when the user wants named subagents.
+- Before pushing, run a secret scan and a skeptic/freshness review (templates: `assets/templates/skill-reviewer-agent.md`, `assets/templates/agents/reverse-skeptic-verifier.md`, `assets/templates/agents/reverse-freshness-safety.md`).
 
 ## Keeping this skill updated (safe maintenance)
 
