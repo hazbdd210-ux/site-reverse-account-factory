@@ -1,10 +1,23 @@
 // Full empirical investigation harness for opencode free-tier 429 wall.
 // Run with: BUN_BE_BUN=1 /root/.opencode/bin/opencode /root/tests/full_inv.mjs '<json cfg>'
 // Never logs the proxy URL or credentials (only random proxySid labels).
-import { readFileSync, appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { readFileSync, appendFileSync, mkdirSync, writeFileSync, existsSync } from "node:fs";
 import { randomBytes } from "node:crypto";
+import { fileURLToPath } from "node:url";
 
-const CFG = JSON.parse(readFileSync("/opt/opencode-bridge/config.json", "utf8"));
+// Config resolution (same pattern as other opencode_bridge_*.mjs scripts):
+//   $BRIDGE_CONFIG -> ../config.json (relative to this script) -> /opt/opencode-bridge/config.json
+const _cfgCandidates = [
+  process.env.BRIDGE_CONFIG,
+  new URL("../config.json", import.meta.url).pathname,
+  "/opt/opencode-bridge/config.json",
+].filter(Boolean);
+const _cfgPath = _cfgCandidates.find((p) => existsSync(p));
+if (!_cfgPath) {
+  console.error("config.json not found. Set BRIDGE_CONFIG or place config.json next to bridge.mjs / in /opt/opencode-bridge/.");
+  process.exit(1);
+}
+const CFG = JSON.parse(readFileSync(_cfgPath, "utf8"));
 const UA = process.env.INV_UA || CFG.user_agent || "opencode/latest/3.0.0/cli";
 const UPSTREAM = "https://opencode.ai/inference/openai/v1/chat/completions";
 const B62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
