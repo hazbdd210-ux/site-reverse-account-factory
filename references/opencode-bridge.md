@@ -29,6 +29,7 @@ Companion files (all paths below are relative to the standalone repo root):
 - `docs/opencode-bridge-test-quota.md` — Dec 22 per-IP vs global verdict report (per-IP 40 confirmed; claims "not per session id" superseded)
 - `docs/opencode-bridge-full-investigation-2026-12-22.md` — 10-phase empirical investigation: per-SID 10-request #11 wall, IP+SID double lock, recovery lower bound, rate/ASN/SID/model/direct tests, CC behavior
 - `docs/opencode-bridge-protocol-audit-2026-12-22.md` — protocol audit report
+- `references/opencode-bridge-2026-12-25-verification.md` — 2026-12-25 live verdict (dead proxy diagnosis + hardening; observed evidence)
 - `FINDINGS.md` — raw measurement log and corrections
 - `README.md` — short setup + behavior summary
 
