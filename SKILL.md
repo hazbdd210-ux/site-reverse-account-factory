@@ -1,6 +1,6 @@
 ---
 name: site-reverse-account-factory
-description: "Reverse-engineer website signup/login flows into Python account-creation automation (temp email, captcha, verify, save), plus post-signup API clients, hosted API ports (Cloudflare Pages Functions/Workers), and the local OpenCode free-gateway ↔ Anthropic bridge (opencode-bridge on :5052) for Claude Code with deepseek-v4.1-flash-free (1M-token UA lane, proxy/SID rotation, quota/429 behavior, error mapping, test tooling). Also build evidence-first REST/MCP/CLI bridges to legacy/on-prem software with no API (vendored Bridge Anything workflow: BRIDGE.md/UNKNOWNS.md/DATA-PROTECTION.md, read-only DB, guarded writes, contract-first adapters). Use when asked to reverse a site for auto accounts, build an account factory, add features on created accounts, port signup automation, adapt a creator to a new domain, work on opencode-bridge / Claude Code free models, or bridge legacy systems (ERP, practice management, desktop DB) to an app/agent."
+description: "Reverse-engineer a website signup/login/verification flow into runnable account-creation automation (capture-first, no invented endpoints) with temp mail, captcha/challenge handling, verification, and account persistence. Also use for: adapting an existing account-factory/creator to a new domain, adding post-signup feature clients on created accounts, or porting that captured flow to a hosted API only when explicitly requested. Separate scope: configure/debug the local opencode-bridge (OpenCode free gateway ↔ Anthropic /v1/messages for Claude Code) including 1M-context deepseek lane, proxy/SID rotation, 429/quota behavior, and test tooling. Separate scope: build evidence-first REST/MCP/CLI bridges to legacy/on-prem software with no usable API (Bridge Anything workflow). Do NOT use for generic web scraping, normal frontend bugs, generic API-client work unrelated to captured signup/auth flows, generic OpenAI/proxy setup unrelated to opencode-bridge, or generic MCP servers unrelated to legacy bridge workflows."
 ---
 
 # Site Reverse Account Factory
@@ -9,23 +9,34 @@ Turn any target site into a working auto-account creator. Output is production-r
 
 ## When to activate
 
-- User gives a URL and wants auto account creation
-- User wants to port an existing creator (email + captcha + signup + verify) to a new site
-- User asks for reverse engineering of signup/auth flow
-- User wants features that run on the created accounts (e.g. generate/edit
-  images, query credits, export data, API clients) or to package the toolkit
-  into a folder/CLI
-- User says "اعمل زي المشروع ده لموقع X" or "reverse this site for accounts"
-- User wants an AI-gateway account/API key (Token Harbor: signup + free-models consent + `thk_live_` key + OpenAI/Anthropic-compatible API)
-- User asks about vidlark.ai (accounts + image/video CLI) or veo3ai.io (accounts + site API notes), or asks to split each project into its own standalone repo (project code + `.env.example` only, no Cloudflare Workers)
-- User asks about `/opt/opencode-bridge`, Claude Code on OpenCode free models
-  (`deepseek-v4.1-flash-free`), 1M-token prompts, or 429/quota/proxy rotation
-  through the local Anthropic bridge
-- User shares a third-party CLI/script to audit, or the site uses Vercel challenge,
-  Clerk auth, Kasada `x-is-human`, or an SSE-only chat UI
-- User needs data from legacy/on-prem software with no usable API (practice
-  management, dealer, tax/accounting, ERP, desktop DB) and wants a bridge,
-  REST API or MCP server for it (`references/bridge-anything/`)
+Use this skill when the request is in one of these scopes:
+
+**A) Account-factory / site reverse (primary)**
+- User gives a URL and wants auto account creation, or asks to reverse signup/auth/verification flow.
+- User wants to port an existing creator (email + captcha/challenge + signup + verify + save) to a new site/domain.
+- User wants post-signup features on created accounts (generate/edit images, query credits, export data) by reusing captured session/API flows.
+- User shares a third-party CLI/script to audit, or the target uses Turnstile, Vercel Security Checkpoint challenge, Clerk, Kasada `x-is-human`, better-auth OTP, or SSE-only chat UI.
+- User wants to package a working creator/client into a runnable folder/CLI (project code + `.env.example`, no secrets).
+
+**B) opencode-bridge (separate scope)**
+- User asks about `/opt/opencode-bridge`, Claude Code on OpenCode free models (`deepseek-v4.1-flash-free`), 1M-context setup, or 429/quota/proxy/SID rotation through the local Anthropic bridge.
+
+**C) Legacy bridge / Bridge Anything (separate scope)**
+- User needs data from legacy/on-prem software with no usable API (ERP, practice management, dealer, tax/accounting, desktop DB) and wants an evidence-first REST/MCP/CLI bridge.
+
+## When NOT to activate
+
+- Generic web scraping/crawling with no signup/auth/account/API-reverse goal.
+- Normal frontend/backend bugfix unrelated to captured auth/signup flows.
+- Generic OpenAI/Anthropic proxy work unrelated to the local opencode-bridge.
+- Generic MCP/server work unrelated to Bridge Anything / legacy no-API bridge.
+- Requests to bypass DRM/licensing, use real user credentials, or store secrets in repo.
+
+## Disambiguation (read this first)
+
+- "Claude Code + OpenCode free model / quota 429 / 1M context / local Anthropic endpoint" => **opencode-bridge** (`references/opencode-bridge.md`).
+- "Legacy/on-prem software has no API, need REST/MCP/CLI bridge" => **Bridge Anything** (`references/bridge-anything/SKILL.md`).
+- "Reverse this site / make accounts / adapt creator / call post-signup API" => **account-factory flow** (this file + relevant references).
 
 ## Hard constraints
 
