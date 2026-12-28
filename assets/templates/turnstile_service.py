@@ -271,10 +271,13 @@ PLACEHOLDER_KEYS = {"", "change-me-to-a-long-random-string"}
 
 
 def _check(request: Request, x_api_key: str):
-    """X-API-Key auth (fail-closed) + simple per-IP rate limit (30/min)."""
+    """X-API-Key auth (fail-closed) + simple per-IP rate limit (30/min).
+
+    TS_API_KEY must be set to a real secret. Never deploy this service without it.
+    """
     if KEY in PLACEHOLDER_KEYS:
         raise HTTPException(status_code=503, detail="TS_API_KEY is not configured on the server")
-    if not secrets.compare_digest(x_api_key or "", KEY):
+    if not x_api_key or not secrets.compare_digest(x_api_key, KEY):
         raise HTTPException(status_code=401, detail="bad or missing X-API-Key")
     ip = request.client.host if request.client else "?"
     now = time.time()

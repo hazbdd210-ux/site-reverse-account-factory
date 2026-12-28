@@ -10,7 +10,7 @@ REST/MCP/CLI bridges next to legacy/on-prem software without an API.
 ## Contents
 
 - [`SKILL.md`](SKILL.md) — skill entrypoint, pipeline, decision tree, bridge summary
-- [`references/opencode-bridge.md`](references/opencode-bridge.md) — complete opencode-bridge manual (topology, config, API, limits, translation, session ids, rotation chain, error mapping, gateway UA lanes/shape gates, quota semantics, Claude Code setup, code map, 2026-12-25 live verification/hardening, ops checklist)
+- [`references/opencode-bridge.md`](references/opencode-bridge.md) — canonical opencode-bridge manual (topology, config, API, limits, translation, session ids, pool+proxy/SID rotation, error mapping, gateway UA lanes/shape gates, quota semantics, Claude Code setup, code map, ops checklist). Treat dates/limits as observed evidence and re-verify live.
 - [`references/opencode-bridge-2026-12-25-verification.md`](references/opencode-bridge-2026-12-25-verification.md) — 2026-12-25 live verdict (not unlimited), dead proxy diagnosis, hardening fixes and deployment
 - [`references/opencode-bridge-test-429.md`](references/opencode-bridge-test-429.md) — 429 → proxy rotation verification report (redacted)
 - [`references/opencode-bridge-test-quota.md`](references/opencode-bridge-test-quota.md) — per-IP vs global quota verdict report (history; per-SID 10-request wall established in the full investigation)
@@ -26,7 +26,7 @@ REST/MCP/CLI bridges next to legacy/on-prem software without an API.
 - [`references/`](references/) — other site-reverse references (captcha, temp mail, proxies, hosting): e.g. `protoface-studio-quick-create.md` (Studio `/create` media flow + worker port + watermark notes), `turnstile-remote-solver.md` (VPS solver, action, /http_post), `generated-media-hosting.md` (tmpfiles upload), `vidlark-account-factory.md`, `veo3-account-factory.md`
 - [`scripts/`](scripts/) — helper scripts (including `opencode_bridge_*.mjs` test tools)
 - [`bridge/`](bridge/) — **complete sanitized bridge bundle** (opencode-bridge source including the 2026-12-22 per-SID rotation fix + ops + docs + scripts + security note, Bridge Anything skill + README, and [`bridge/bridge-complete.zip`](bridge/bridge-complete.zip)) — no `config.json`
-- [`assets/opencode-bridge/`](assets/opencode-bridge/) — bundled bridge source + ops files (`bridge.mjs`, `run.sh`, `config.example.json`, systemd unit, Claude Code env template, `README.md`, `FINDINGS.md`, `PROVENANCE.md`, `bridge-files.zip`) — sanitized, no `config.json`
+- [`assets/opencode-bridge/`](assets/opencode-bridge/) — sanitized bridge bundle copy (`bridge.mjs`, `run.sh`, `config.example.json`, systemd unit, Claude Code env template, docs). No `config.json` / no secrets. Canonical behavior/manual: `references/opencode-bridge.md` (bundle docs may lag; regenerate when drift is found).
 - [`assets/`](assets/) — signup/CAPTCHA templates (incl. `vercel_clearance.py`, `clerk_auth.py`, `sse_fetch_hook.js`)
 
 ## Secrets
