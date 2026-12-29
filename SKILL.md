@@ -286,6 +286,7 @@ defaults `accounts/` and `outputs/` next to itself.
 | OAuth-only (Google/Microsoft) | Stop pure HTTP path. Offer browser OAuth automation or ask user for token strategy |
 | Magic link only | Temp email + poll + open link |
 | Heavy bot protection / fingerprint | Browser path required; document limitations |
+| reCAPTCHA v3 / Enterprise (invisible, `api/enterprise.js?render=`) | Detect sitekey+action (`___grecaptcha_cfg`/bundle), mint token via real-browser `grecaptcha.execute` on same origin; verify by submitting to the site's real verify endpoint (mint ≠ accept). Solver: `assets/templates/recaptcha_v3_solver.py` (`references/recaptcha-v3-browser-solver.md`) |
 | HTTP 429/403 + `x-vercel-mitigated: challenge` / `x-vercel-challenge-token` | Real-browser clearance; wait for httpOnly `_vcrcs`, export cookies. Legacy Python PoW POST returns 400/705/708 (don't ship it as solver). See `references/vercel-challenge-v2.md` |
 | Clerk auth host `clerk.<domain>`; cookies `__client` / `__client_uat` / `__session` | `POST /v1/client/sign_ins` → first/second factor → session `/touch` + `/tokens` → handshake; Chrome-like headers required (bare urllib = 403); script reviewed has no sign-up. See `references/clerk-auth-flow.md` |
 | Chat POST needs Kasada `x-is-human` / SSE stream / model dropdown | Hidden Playwright engine + route intercept + fetch hook; guest flow live-tested (OK in 1.8 s; 57 SSE events captured); watch duplicate-submit retry. See `references/kasada-playwright-sse.md` |
