@@ -73,7 +73,8 @@ Use this skill when the request is in one of these scopes:
    - Solve **lazily** when the site answers `CAPTCHA_REQUIRED` (send token in the site's header e.g. `x-captcha-response` and retry), but check the bundle/signup-config first: sites that render the widget unconditionally (protoface `action:"signup"`) must be solved proactively with the matching `action`; a token without it is rejected `challenge_failed`.
    - With a proxy, comparing browser vs HTTP egress IP is a diagnostic for a burnt proxy, not a universal rule — Turnstile tokens are not IP-bound (test cross-IP portability; needed for Worker→VPS-solver flows).
    - Vercel challenge (HTTP 429/403 + `x-vercel-mitigated: challenge` + `x-vercel-challenge-token`): current v2 uses `challenge.v2.min.js` + Go WASM + a binary proof body; the legacy pure-Python seed/multiplier solver is rejected live (400/705/708). Let a real browser solve it, wait for the httpOnly `_vcrcs` cookie, export cookies. See `references/vercel-challenge-v2.md` + `assets/templates/vercel_clearance.py`.
-   - reCAPTCHA / hCaptcha → same browser approach or note 2captcha-style service if user has key
+   - reCAPTCHA v3 / Enterprise v3 (invisible, score-based) → mint a real token by replaying the page's own `grecaptcha.execute(sitekey,{action})` in a real Chromium on the same origin (Playwright). Detect sitekey/action from `api|enterprise.js?render=`, `___grecaptcha_cfg`, or bundle; action must match. Prove by submitting to the site's real verify endpoint (a minted token ≠ guaranteed accept). See `references/recaptcha-v3-browser-solver.md` + `assets/templates/recaptcha_v3_solver.py`.
+   - reCAPTCHA v2 checkbox / hCaptcha → real-browser widget interaction (or 2captcha-style service if user has key).
    - Store sitekey as constant. See `references/cloudflare-turnstile-camoufox.md`.
 
 5. **Auth client**
@@ -324,6 +325,7 @@ defaults `accounts/` and `outputs/` next to itself.
 - Read `references/capture-checklist.md` before any network work.
 - Read `references/emailnator-mini.md` when wiring temp email (the full v1.0 client is `references/emailnator-full-client.md` — it is what ships in the project folders).
 - Read `references/cloudflare-turnstile-camoufox.md` before writing a Turnstile solver.
+- Read `references/recaptcha-v3-browser-solver.md` for reCAPTCHA v3/Enterprise (invisible) — browser-replay token minting, action/sitekey detection, and verified accept-vs-mint evidence.
 - Read `references/better-auth-otp.md` for passwordless OTP sites.
 - Read `references/vercel-challenge-v2.md` when a site answers 429/403 with `x-vercel-challenge-token` (legacy Python PoW rejected; browser `_vcrcs` clearance + tested helper).
 - Read `references/clerk-auth-flow.md` for Clerk prebuilt auth (sign_ins status machine, OTP, session tokens + handshake, multi-account jars).
