@@ -27,7 +27,8 @@ REST/MCP/CLI bridges next to legacy/on-prem software without an API.
 - [`scripts/`](scripts/) — helper scripts (including `opencode_bridge_*.mjs` test tools)
 - [`bridge/`](bridge/) — **complete sanitized bridge bundle** (opencode-bridge source including the 2026-12-22 per-SID rotation fix + ops + docs + scripts + security note, Bridge Anything skill + README, and [`bridge/bridge-complete.zip`](bridge/bridge-complete.zip)) — no `config.json`
 - [`assets/opencode-bridge/`](assets/opencode-bridge/) — sanitized bridge bundle copy (`bridge.mjs`, `run.sh`, `config.example.json`, systemd unit, Claude Code env template, docs). No `config.json` / no secrets. Canonical behavior/manual: `references/opencode-bridge.md` (bundle docs may lag; regenerate when drift is found).
-- [`assets/`](assets/) — signup/CAPTCHA templates (incl. `vercel_clearance.py`, `clerk_auth.py`, `sse_fetch_hook.js`)
+- [`references/recaptcha-v3-browser-solver.md`](references/recaptcha-v3-browser-solver.md) — reCAPTCHA v3/Enterprise browser-replay token minting (real Chromium `grecaptcha.execute`, sitekey/action detection, verified accept-vs-mint evidence)
+- [`assets/`](assets/) — signup/CAPTCHA templates (incl. `vercel_clearance.py`, `clerk_auth.py`, `sse_fetch_hook.js`, `recaptcha_v3_solver.py`)
 - [`assets/templates/agents/`](assets/templates/agents/) — sub-agent swarm templates for reverse engineering (recon/capture/auth/challenge/verification/post-signup/implementer/skeptic/freshness-safety)
 
 ## Secrets
